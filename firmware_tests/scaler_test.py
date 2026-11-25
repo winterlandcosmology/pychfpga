@@ -1372,9 +1372,15 @@ class TestScaler(TestModule):
 
         #pytest.skip("TODO: implement")
         logger = self.get_logger()
-        FRAMES_PER_BURST = 16
-        frames_to_mode = {2: 0, 4: 1, 8: 2, 16: 3}
-        mode = frames_to_mode.get(FRAMES_PER_BURST, -1)
+        if self.board.CAPTURE_TYPE == 'PROBER':
+            FRAMES_PER_BURST = 3  # the ICE PROBER's 2-bit BURST_LENGTH allows 1..4 frames per burst
+            mode = 0  # ignored by the PROBER
+        elif self.board.CAPTURE_TYPE == 'UCAP':
+            FRAMES_PER_BURST = 16
+            frames_to_mode = {2: 0, 4: 1, 8: 2, 16: 3}
+            mode = frames_to_mode.get(FRAMES_PER_BURST, -1)
+        else:
+            raise RuntimeError(f"test_averages: unsupported capture engine {self.board.CAPTURE_TYPE!r}")
         assert num_frames % FRAMES_PER_BURST == 0, f"{num_frames} frames cannot be divided into bursts of {FRAMES_PER_BURST} frames"
         for ch in range(len(self.board.chan)):
             self.board.chan[ch].FUNCGEN.BYTE_A = randint(0, 255)
