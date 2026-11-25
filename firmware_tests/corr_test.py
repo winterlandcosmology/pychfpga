@@ -38,7 +38,11 @@ class TestCorr(TestModule):
         # GLOBAL_TRIG=0; with those held, the board sends no correlator packets
         # (Wireshark: beacons only). Spectrum tests start UCAP themselves.
 
-    def _inject_spectrum(self, func, postscaler=26, channels=None, **kwargs):
+    def _inject_spectrum(self, func, postscaler=None, channels=None, **kwargs):
+        if postscaler is None:
+            # Identity postscaler: the injected value reaches the correlator unchanged
+            # (20 on ICE, 26 on CRS). A fixed 26 made ICE spectra 64x too large.
+            postscaler = self.collection_constants(self.test_config).IDENTITY_POSTSCALER
         spectrum = gen_data(func, samples=self.data.NUM_SAMPLES, **kwargs)
         spectrum_cmplx = spectrum[::2] + 1j*spectrum[1::2]
         # self.board.set_data_source(source='arb', data=spectrum, channels=channels)
