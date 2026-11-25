@@ -67,7 +67,10 @@ class TestCorr(TestModule):
     async def _read_spectrum(self, cap_mode=0):
         receiver = self.data_receiver
         receiver.flush()
-        self.board.start_data_capture(period=0.1, source='scaler', data_type=cap_mode)
+        # Dual resolution (mode 4) sends even and odd bins in consecutive frames, so one
+        # logical frame needs a 2-frame burst (as in scaler_test.test_mult_resolution_capture).
+        self.board.start_data_capture(period=0.1, source='scaler', data_type=cap_mode,
+                                      frames_per_burst=2 if cap_mode == 4 else 1)
         self.board.sync()
         _, data, _ = receiver.read_raw_frames(split=True, source=1)
         data = data[:, -1, :] #get last frame
