@@ -3,7 +3,7 @@
 update-config runs on the REST (event-loop) thread while the receive thread decodes batches.
 Unlocked, a patch could land mid-batch: get_formatted_data read the new fft_2x capture format
 while its buffers were still sized for the old one ("could not broadcast (2,16,512) into
-(2,16,1024)", SN0516 2026-11-25), and the batch was dropped.
+(2,16,1024)", SN0516 2026-11-25), and the whole batch, correlator packets included, was dropped.
 """
 import threading
 
@@ -59,3 +59,42 @@ def test_config_patch_waits_for_the_batch_in_progress():
     assert not patched_during_batch, 'update_config applied while a batch was being decoded'
     assert raw.seen == ['old', 'old']
     assert rx.data_config.raw.capture_format == 'new'
+
+
+class _FailingRaw:
+    def update_config(self):
+        pass
+
+    def process_udp_packets(self):
+        raise ValueError('could not broadcast input array from shape (2,16,512) into shape (2,16,1024)')
+
+
+class _Corr:
+    def __init__(self):
+        self.consumed = []
+
+    def update_config(self):
+        pass
+
+    def process_udp_packets(self):
+        pass
+
+    def after_process_udp_packets(self, dt):
+        pass
+
+    def get_formatted_data(self):
+        return 'corr-rows'
+
+    def consume(self, data):
+        self.consumed.append(data)
+
+
+def test_raw_decode_failure_still_processes_the_correlator_batch():
+    corr = _Corr()
+    rx = _receiver({'raw': _FailingRaw(), 'corr': corr})
+
+    rx.process_packets()
+
+    assert corr.consumed == ['corr-rows']
+    assert rx.processing_errors == 1
+    assert 'could not broadcast' in rx.last_processing_error

@@ -668,30 +668,39 @@ class RawAcqReceiver(object):
 
             self.received_packets += self.n_stored
 
-            try:
-                raw = self.processors.get("raw")
-                if raw:
+            # Both processors read the same packet batch. Each has its own error handling, so a
+            # raw decode failure does not drop the batch's correlator packets (an incomplete
+            # correlator row). A failure drops only that processor's share of the batch and
+            # keeps the receive thread alive: re-raising here used to end the thread while
+            # status() still reported the receiver as started.
+            raw = self.processors.get("raw")
+            if raw:
+                try:
                     raw.process_udp_packets()
-                corr = self.processors.get("corr")
-                if corr:
+                except Exception as e:
+                    self._record_processing_error('raw', e)
+            corr = self.processors.get("corr")
+            if corr:
+                try:
                     t_corr = time.time()
                     corr.process_udp_packets()
                     corr.after_process_udp_packets(time.time() - t_corr)
                     corr.consume(corr.get_formatted_data())
-            except Exception as e:
-                # Drop this batch and keep the receive thread alive. Re-raising here used to end
-                # the thread while status() still reported the receiver as started.
-                self.processing_errors += 1
-                self.last_processing_error = repr(e)
-                self.log.exception(
-                    f'{self!r}: process_packets: dropped a batch of {self.n_stored} packets '
-                    f'({self.processing_errors} processing errors so far)')
-                return
+                except Exception as e:
+                    self._record_processing_error('corr', e)
 
             t3 = time.time()
 
             self.packet_max_processing_time = max(t3 - t0, self.packet_max_processing_time)
             self.packet_current_processing_time += t3 - t0
+
+    def _record_processing_error(self, processor, error):
+        """Count and log a failed batch for one processor; the receive thread keeps going."""
+        self.processing_errors += 1
+        self.last_processing_error = f'{processor}: {error!r}'
+        self.log.exception(
+            f'{self!r}: process_packets: the {processor} processor dropped a batch of '
+            f'{self.n_stored} packets ({self.processing_errors} processing errors so far)')
 
     def flush(self, timeout=0.001, max_flush_time=2, verbose=0, **kwargs):
         """Clear packet buffer bookkeeping (UDPPacketReceiver-compatible signature).
