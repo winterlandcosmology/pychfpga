@@ -69,6 +69,8 @@ class UCorrPacketProcessor(PacketProcessorBase):
         self.config = None
         self.NCHAN = None
         self.NCLK = None
+        self.CORR_ID = np.uint16(0)
+        self.foreign_corr_packets = 0  # records dropped because their correlator field is not this board's
         self.bin_map = None
         self.prod_map = None
         self.conj_map = None  # products the firmware delivers conjugated (CT3 channel order), un-conjugated on receive
@@ -159,6 +161,8 @@ class UCorrPacketProcessor(PacketProcessorBase):
         # get independent parameters from the configuration
         self.NCHAN = config.NCHAN
         self.NCLK = config.NCLK
+        # Software CORR_ID programmed in the board (slot - 1, or 0 without a slot)
+        self.CORR_ID = np.uint16(getattr(config, 'CORR_ID', 0) or 0)
 
         self.NPROD = self.NCHAN * (self.NCHAN + 1) // 2
 
@@ -394,6 +398,23 @@ class UCorrPacketProcessor(PacketProcessorBase):
 
         # Decode header fields. stream_id top 5 bits = corr id, low 11 bits = bin index, flags hi nibble = bin_set.
         np.right_shift(self.buf_stream_id[:n], 11, out=corr, where=mask)
+        # The firmware sends CORR_ID + core number (UCMAC44_ARRAY.vhd), so subtract the board's
+        # CORR_ID. This lets a board run in corr16 in any crate slot: CORR_ID is slot - 1, and
+        # without the subtraction only a board in slot 1 or without a slot (CORR_ID = 0) decoded.
+        # Fields below CORR_ID wrap around in uint16 and are rejected with those >= NCORRS.
+        np.subtract(corr, self.CORR_ID, out=corr, where=mask)
+        corr_ok = self.tmp_mask[:m].reshape(n, nf)
+        np.less(corr, self.NCORRS, out=corr_ok, where=mask)
+        np.bitwise_and(corr_ok, mask, out=corr_ok)
+        n_foreign = int(np.count_nonzero(mask)) - int(np.count_nonzero(corr_ok))
+        if n_foreign:
+            if not self.foreign_corr_packets:
+                warnings.warn(
+                    f"UCorrPacketProcessor: dropping correlator packets whose correlator field is "
+                    f"outside CORR_ID {int(self.CORR_ID)} + 0..{self.NCORRS - 1}. Check that "
+                    f"CORR_ID matches the board sending to this receiver.")
+            self.foreign_corr_packets += n_foreign
+            np.copyto(mask, corr_ok)
         np.bitwise_and(self.buf_stream_id[:n], self.bin_mask, out=bin_, where=mask)
         np.right_shift(self.buf_flags[:n], 4, out=binset, where=mask)
         np.bitwise_and(self.buf_ts[:n], self.ts_mask, out=ts, where=mask)

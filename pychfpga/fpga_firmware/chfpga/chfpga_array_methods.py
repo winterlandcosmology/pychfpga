@@ -1963,8 +1963,11 @@ class chFPGAArrayMethods(ArrayMethods):
         if not any(cfg.has_changed(context=ctx) for cfg in corrs_cfgs):
             return self._corr_data_config
 
-        # List of fields that must be identical on every board
+        # List of fields that must be identical on every board. CORR_ID is one: the receiver
+        # subtracts it from each packet's correlator field, and boards in different slots send
+        # overlapping fields (slot - 1 + core), so one receiver can decode only one CORR_ID.
         corr_fields = (
+            "CORR_ID",
             "NCHAN",
             "NCLK",
             "NDECIM",
