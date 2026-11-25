@@ -671,6 +671,19 @@ class DirectGainCalc(GainCalc):
             for i in ix
         }
 
+    def mask_rfi(self, signal, filtered_signal, threshold):
+        """Mask gains that deviate from the fit by more than ``threshold`` in either direction.
+
+        ``GainCalc.mask_rfi`` masks only gains below the fit: RFI raises a bin's RMS and so
+        lowers its gain. A direct gain is target/RMS, so a bin with a tiny RMS (a quantised
+        low level, a filtered band edge, or a near-zero draw in a single frame) gets a gain far
+        above the fit. Left unmasked, the Fourier low-pass spreads it across the band: two such
+        bins in 1024 raised the whole channel's gains ~38x, and a single repeated frame
+        (funcgen arb replay) gave an output RMS ~5x the target.
+        """
+        super().mask_rfi(signal, filtered_signal, threshold)
+        signal.mask |= abs(signal) > abs(filtered_signal * threshold)
+
     def get_filtered_gains(self, ix=None):
         """Return RFI-filtered float gains and a per-bin mask."""
         if ix is None:

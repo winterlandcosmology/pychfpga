@@ -397,3 +397,56 @@ def test_end_to_end_direct_gain_from_fft_rms(two_channel_calc, fft_processor):
     gain_vec, glog = gc.get_gains()[(0, 1, 0)]
     assert glog == -1
     assert gain_vec[1] == pytest.approx(gc.target_full / re_val, rel=1e-5)
+
+
+def _filtered_gain(rms, post_gain_bits=28):
+    """Filtered DirectGainCalc gains (as fpga_master applies them) for one channel's RMS."""
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[0], n_bins=rms.size,
+                        post_gain_bits=post_gain_bits)
+    gc.update_gains(np.array([0]), rms[np.newaxis, :])
+    filtered, _ = gc.get_filtered_gains()
+    return gc, filtered[(0, 1, 0)][0]
+
+
+def _output_rms_over_target(gc, gains, signal_rms):
+    """Scaler output RMS (in output counts) of a signal with per-bin signal_rms, over the target."""
+    out = gains * signal_rms / 2.0**gc.post_gain_bits
+    return np.sqrt(np.mean(out[1:]**2)) / gc.target_rms
+
+
+def _averaged_noise_rms(rng, n_bins=1024, sigma=30.0, n_frames=100):
+    x = sigma * (rng.standard_normal((n_frames, n_bins)) + 1j * rng.standard_normal((n_frames, n_bins)))
+    return np.sqrt(np.mean(np.abs(x / np.sqrt(2))**2, axis=0))
+
+
+def test_filtered_gains_are_unbiased_on_averaged_noise():
+    rms = _averaged_noise_rms(np.random.default_rng(1))
+    gc, gains = _filtered_gain(rms)
+    assert _output_rms_over_target(gc, gains, rms) == pytest.approx(1.0, abs=0.02)
+
+
+def test_near_empty_bins_do_not_raise_the_whole_channel_gain():
+    """A bin with a tiny RMS gets a gain far above the fit; it must be masked, not smoothed in.
+
+    With only low gains masked, two such bins in 1024 raised the mid-band gains ~38x.
+    """
+    rms = _averaged_noise_rms(np.random.default_rng(2))
+    _, clean = _filtered_gain(rms)
+    rms[[200, 600]] = 0.05
+    _, gains = _filtered_gain(rms)
+    ratio = (gains / clean)[80:-80]  # against the same spectrum without the near-empty bins
+    assert ratio.min() > 0.95 and ratio.max() < 1.05
+
+
+@pytest.mark.parametrize('seed', [3, 4, 5])
+def test_single_frame_spectrum_gives_the_target_output_rms(seed):
+    """One fixed frame (funcgen arb replay): every bin's |X| is a single Rayleigh draw.
+
+    The small draws give gains far above the fit; with only low gains masked the output RMS
+    was ~5.6x the target (5.16x measured on SN0516 with --funcgen-arb noise).
+    """
+    rng = np.random.default_rng(seed)
+    n_bins = 1024
+    rms = np.abs(30.0 * (rng.standard_normal(n_bins) + 1j * rng.standard_normal(n_bins)) / np.sqrt(2))
+    gc, gains = _filtered_gain(rms)
+    assert _output_rms_over_target(gc, gains, rms) == pytest.approx(1.0, abs=0.15)
