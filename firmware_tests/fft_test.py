@@ -16,8 +16,9 @@ class TestFFT(TestModule):
     SCALER_COMPLEX_POSTSCALER = 20
     FFT_COMPLEX_CAPTURE_MODE = 'fft_2x'
     SIM_COMPARE_DATA_ROOT = Path(__file__).resolve().parent / 'casper_simulations' / 'sim_data'
+    # Keyed by PLATFORM, the board part number: 'MGK7MB' (IceBoard) or 'CRS'.
     SIM_COMPARE_CONFIGS = {
-        'ICE': {
+        'MGK7MB': {
             'instrument': 'ice',
             'capture_mode': 'fft_full',
             'adc_bits': 8,
@@ -93,7 +94,7 @@ class TestFFT(TestModule):
         channels = [0]
         # CAPTURE_WIDTH is a yaml test-path pin, not an FFT get_constants field.
         capture_width = int(self.test_config.constants.CAPTURE_WIDTH)
-        scaler_eight_bit = capture_width > 4 and self.data.PLATFORM == 'ICE'
+        scaler_eight_bit = capture_width > 4 and self.data.PLATFORM == 'MGK7MB'
         self.board.set_channelizer(
             fft_bypass=False,
             scaler_bypass=False,
@@ -102,7 +103,7 @@ class TestFFT(TestModule):
             scaler_cap_data_type=self.FFT_COMPLEX_CAPTURE_MODE,
             offset_binary_encoding=False,
             scaler_eight_bit=scaler_eight_bit,
-            prober_user_flags=False if self.data.PLATFORM == 'ICE' else None,
+            prober_user_flags=False if self.data.PLATFORM == 'MGK7MB' else None,
             scaler_rounding_mode=0,
             symmetric_saturation=False,
             channels=channels,
