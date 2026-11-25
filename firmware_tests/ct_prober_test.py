@@ -489,7 +489,7 @@ class TestCTProber(TestModule):
         receiver = await self.ca.get_ct_data_receiver_async(verbose=self.test_config.loglevelrecv)
         receiver.flush()
         ts, data, counts = receiver.read_frames(ncap=self.NCAP, format='32',
-                                                chan_first=False)
+                                                chan_first=False, skip_first_incomplete=True)
         switched_lane = (int(data[0, 0, 0]) >> 16) & 0xF
         logger.debug(f"test_lane_switch: switched_lane={switched_lane}")
         assert switched_lane == target_lane, "inner header lane number"
@@ -543,7 +543,8 @@ class TestCTProber(TestModule):
 
         receiver = await self.ca.get_ct_data_receiver_async(verbose=self.test_config.loglevelrecv)
         receiver.flush()
-        ts, data, counts = receiver.read_frames(ncap=self.NCAP, chan_first=False)
+        ts, data, counts = receiver.read_frames(ncap=self.NCAP, chan_first=False,
+                                                skip_first_incomplete=True)
         ref_data = np.full(data.shape[2], expected, dtype=np.complex64)
         logger.debug(f"test_constant_pattern_nibble_decode: received_first16={data[0, 0, :16]}")
         logger.debug(f"test_constant_pattern_nibble_decode: reference_first16={ref_data[:16]}")

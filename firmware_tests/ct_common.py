@@ -164,8 +164,11 @@ async def set_capture_ct(board, array, *, ncap=1, lane=0, frames_per_burst=1, fo
         logger.debug(f"set_capture_ct: geometry={geometry}")
     receiver = await array.get_ct_data_receiver_async(verbose=recv_verbose)
     receiver.flush()
+    # The flush happens here, not in read_frames, so ask explicitly to drop a burst
+    # that was already in flight (read_frames only does that when it flushes itself).
     ts, data, counts = receiver.read_frames(
-        ncap=ncap, format=format, chan_first=False, split=split)
+        ncap=ncap, format=format, chan_first=False, split=split,
+        skip_first_incomplete=True)
     data, counts = select_board_channel(board, array, data, counts)
     if logger is not None:
         logger.debug(f"set_capture_ct: ts={ts.tolist()} data_shape={data.shape} "
