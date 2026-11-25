@@ -441,7 +441,10 @@ class GainCalc(object):
         # We eliminate all high frequency beyond num_components
         f_signal[..., num_components: -num_components] = 0
         filtered = np.fft.ifft(f_signal, axis=-1)[..., signal_length // 2: -signal_length // 2 + 1]
-        filtered = (filtered.real).astype(np.int32).astype(np.complex64)
+        # int64, not int32: DirectGainCalc float gains exceed 2**31 (up to the scaler's
+        # float maximum ~4.5e15), and an int32 cast wrapped them negative, which made
+        # _sanitize_float_gains replace the whole channel with the minimum gain.
+        filtered = (filtered.real).astype(np.int64).astype(np.complex64)
         return filtered
 
     def mask_rfi(self, signal, filtered_signal, threshold):
@@ -527,7 +530,10 @@ class GainCalc(object):
         threshold = 1.2
         # Create a copy of the signal as a masked array with nothing initially
         # masked. Masks will be addes gradually as we iterate. We wil work on the log of the signal.
-        masked_signal = np.ma.array(np.log(signal), mask=False)
+        log_signal = np.log(signal)
+        # Bins without a usable value (NaN/inf, e.g. bins with no measured RMS) are left out
+        # of the fit, so it interpolates over them; unmasked, a single NaN made every fit NaN.
+        masked_signal = np.ma.array(log_signal, mask=~np.isfinite(log_signal))
         masked_signal.mask[..., 0] = True  # the first bin is always bad because of DC component in bin 0
         # Pre-allocate storage for the poly-filtered results to save time
         filtered_signal = np.empty(signal.shape)
@@ -584,6 +590,17 @@ def _sanitize_float_gains(g):
         row[:] = np.clip(row, _SCALER_FLOAT_GAIN_MIN, _SCALER_FLOAT_GAIN_MAX)
         row[:] = _ensure_scaler_float_encodable(row)
     return out[0] if single_row else out.reshape(g.shape)
+
+
+def post_gain_bits_for_capture(data_width, output_bits=4, gain_bits=16):
+    """Return the ``post_gain_bits`` that maps a captured FFT RMS to the scaler output.
+
+    The scaler output is ``fft * gain / 2**(fft_width + gain_bits - output_bits)``, and the
+    gain-calibration capture carries the top ``data_width`` bits of the FFT, so the RMS
+    measured on it needs ``data_width + gain_bits - output_bits``. For example ICE fft_2x
+    (16 of 24 bits) gives 28, ICE fft_full 36 and CRS (32-bit captures) 44.
+    """
+    return int(data_width) + int(gain_bits) - int(output_bits)
 
 
 class DirectGainCalc(GainCalc):
@@ -693,7 +710,10 @@ class DirectGainCalc(GainCalc):
             n_capped = int(np.sum(rms_raw < min_rms))
             rms_in = np.maximum(rms_raw, min_rms)
             g = np.array(self.target_full / rms_in, dtype=np.float64)
-            bad_values = (g > _SCALER_FLOAT_GAIN_MAX) | ~np.isfinite(g)
+            # A bin with no measurable RMS has no gain information: mark it bad like the DC
+            # bin, so the filters interpolate it, instead of handing them the maximum gain
+            # (~1e9 times the real level), which made the polynomial fit diverge.
+            bad_values = (g > _SCALER_FLOAT_GAIN_MAX) | ~np.isfinite(g) | (rms_raw < min_rms)
             bad_values[:, 0] = True  # DC bin
             g[bad_values] = np.nan
             finite = np.isfinite(g)

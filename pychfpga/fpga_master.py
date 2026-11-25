@@ -549,7 +549,7 @@ class FPGAMaster(object):
                             weight=0.2,
                             initial_gains=[('*', [1.0, 22])],
                             scaler_cap_data_type='fft_2x',
-                            post_gain_bits=44,
+                            post_gain_bits=None,
                             target_rms=None):
         """Compute digital gains using the direct or legacy iterative method."""
         if not enable:
@@ -581,7 +581,7 @@ class FPGAMaster(object):
                                    noise_injection=None,
                                    number_of_fft_averages=100,
                                    scaler_cap_data_type='fft_2x',
-                                   post_gain_bits=44,
+                                   post_gain_bits=None,
                                    target_rms=None):
         """Compute float digital gains in one shot from full-resolution FFT RMS."""
         ib_chans = self.fpgas.get_iceboards(targets, lane_type='chan').items()
@@ -614,6 +614,16 @@ class FPGAMaster(object):
 
         if target_rms is None:
             target_rms = 1.5 * np.sqrt(2)
+        first_ch = sorted(next(iter(ib_chans))[1])[0]
+        scaler_cfg = first_ib.fpga.chan[first_ch].SCALER.update_config()
+        if post_gain_bits is None:
+            # Derive the scale from the capture just configured: the RMS is measured on the top
+            # fmt_data_width bits of the FFT (ICE fft_2x: 16 of 24 -> 28; CRS: 32 -> 44).
+            post_gain_bits = calculate_gains.post_gain_bits_for_capture(
+                scaler_cfg.capture_format.fmt_data_width,
+                output_bits=8 if scaler_cfg.eight_bit else 4)
+            self.log.info(f'{self!r}: *** Gain calculator : post_gain_bits={post_gain_bits} '
+                          f'(capture data width {scaler_cfg.capture_format.fmt_data_width})')
 
         wait_time = min(
             2.56e-6 * 2**(capture_rate + 1) * number_of_fft_averages / 2, 1.0)
