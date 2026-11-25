@@ -414,7 +414,9 @@ class SCALER(MMI):
                 glin = gains.astype(np.int16)
                 glog = np.int16(glog)
                 gain_words = (glog.astype(np.uint16) << 11) | glin
-                actual_gains = 2**(glog + glog_common) * gains  # includes auto-computed log gain
+                # includes auto-computed log gain. In float64: glog is int16 here, and
+                # 2**(glog + glog_common) overflowed to 0 for exponents >= 15.
+                actual_gains = 2.0**(glog.astype(np.float64) + glog_common) * gains
                 
 
             else: # use linear + log gains
