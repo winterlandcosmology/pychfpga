@@ -492,6 +492,21 @@ class FPGAMaster(object):
         if tasks:
             await asyncio.gather(*tasks)
 
+    async def _final_sync_async(self, ca, fpga_conf):
+        """Run the final array-wide sync, with ``fpga.sync_params`` if it is enabled.
+
+        The section is optional (the corr16 example config has none). ``enable`` selects
+        the config parameters and is not itself a ``sync_async`` argument.
+        """
+        sync_params = fpga_conf.get('sync_params', None)
+        params = dict(sync_params.as_dict()) if sync_params is not None else {}
+        if params.pop('enable', False):
+            # Use config params
+            await ca.sync_async(**params)
+        else:
+            # Use default params
+            await ca.sync_async()
+
     async def _configure_gain_scaler_capture(self, targets, scaler_cap_data_type, capture_rate):
         """Configure scaler bypass FFT capture and refresh raw_acq decoder state."""
         ib_chans = self.fpgas.get_iceboards(targets, lane_type='chan').items()
@@ -1379,12 +1394,7 @@ class FPGAMaster(object):
 
         self.log.info("Synchronizing the array...")
         self.log.info("%%%%%%%%%%%%%%%%%%%%%%%%%%%%% This is the last SYNC %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%")
-        if conf.fpga.sync_params.enable:
-            # Use config params
-            await ca.sync_async(**conf.fpga.sync_params)
-        else:
-            # Use default params
-            await ca.sync_async()
+        await self._final_sync_async(ca, conf.fpga)
         self.log.info("%%%%%%%%%%%%%%%%%%%%%%%%%%%%% Last SYNC is done %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%")
 
         # save the time of frame0 after sync
