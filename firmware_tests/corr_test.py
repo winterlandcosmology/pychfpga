@@ -56,7 +56,10 @@ class TestCorr(TestModule):
                         postscaler=postscaler,
                         gains=1,
                         symmetric_saturation=False,
-                        offset_binary_encoding=False
+                        offset_binary_encoding=False,
+                        # The ICE correlator takes the 4-bit scaler output. State it so a channel
+                        # left in eight-bit mode by an earlier test (fft_test) cannot leak in.
+                        scaler_eight_bit=False if self.board.mb.part_number == 'MGK7MB' else None,
                     ) #other channel parameters do not change so does not need to be specific to selected channels
         self.board.sync()
         return spectrum_cmplx
