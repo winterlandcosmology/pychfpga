@@ -27,10 +27,17 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
     """
 
     DEFAULT_PORT = 54322
+    MAX_REQUEST_SIZE = 64 * 2**20  # bytes; the corr16 data config alone is ~2.15 MiB
 
     def __init__(self, address='', port=DEFAULT_PORT, logging_params={}):
         self.receiver = RawAcqReceiver()
         super(RawAcqAsyncRESTServer, self).__init__(address=address, port=port, heartbeat_string='Rs')
+        # fpga_master posts the full data config, correlator maps included: about 2.15 MiB for
+        # ICE corr16, over aiohttp's default 1 MiB request limit ("413 Request Entity Too
+        # Large"). wtl builds its Application with that default and starts the site from
+        # self.app only after __init__ returns, so replace it here with the same routes.
+        self.app = aiohttp.web.Application(client_max_size=self.MAX_REQUEST_SIZE)
+        self.app.add_routes(self.get_endpoint_routes())
         # self.add_periodic_callback(self.receiver.print_stats, 3000)
 
         # Add a callback to ping the raw_acq data sources periodically to ensure the switches
