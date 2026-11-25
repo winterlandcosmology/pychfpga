@@ -386,6 +386,12 @@ class CTProber(PROBER):
             fmt_four_bits=bool(geometry["four_bits"]),
             use_offset_encoding=bool(geometry["use_offset_binary"]),
         )
+        # Publish what the hardware stamps on the packets, so the receiver config follows a
+        # live LANE_SEL write or a new burst length: bits 3:0 of the stream id carry the
+        # current lane, and each burst holds BURST_LENGTH + 1 packets. No register writes.
+        self.config.update(frames_per_burst=int(self.BURST_LENGTH) + 1)
+        if self.config.has_attr("stream_id"):
+            self.config.update(stream_id=(int(self.config.stream_id) & ~0xF) | int(self.LANE_SEL))
         return self.config
 
     def init(self, **kwargs):
