@@ -98,7 +98,7 @@ loaded on the FPGA. Platform and configuration names follow chFPGA convention ``
      - 16-input 4-bit ADC (high nibble) or (4+4i)-bit FFT data streaming 8 8x10G links
    * -
      - ``corr16``
-     - ``chfpga_ice_corr16_pbg_jun16.bit``
+     - ``chfpga_ice_corr16_2026_11_20.bit``
      - 16-input, 1-board :math:`N^2` correlator
    * - ZCU111
      -

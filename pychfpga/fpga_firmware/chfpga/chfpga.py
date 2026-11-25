@@ -146,7 +146,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             sampling_frequency=800e6,  processing_frequency=200e6, adc_clock_divider=4,
             corr_readout_bins=None),
         dict(platform="MGK7MB", modes=("corr16",),           
-            firmware_url='chfpga_ice_corr16_pbg_jun16.bit', 
+            firmware_url='chfpga_ice_corr16_2026_11_20.bit', 
             bsb_transport=BSB_TRANSPORT_UDP,   
             sampling_frequency=800e6,  processing_frequency=200e6, adc_clock_divider=4,
             corr_readout_bins=(0,0)),
