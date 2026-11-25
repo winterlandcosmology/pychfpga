@@ -121,8 +121,8 @@ class TestScaler(TestModule):
             scaler_bypass_data_type=0,
             scaler_cap_data_type=0,
             offset_binary_encoding=False,
-            scaler_eight_bit=self.data.CAPTURE_WIDTH > 4 and self.data.PLATFORM == 'ICE', #TODO: generalise these for other platforms
-            prober_user_flags=self.data.CAPTURE_WIDTH <= 4 if self.data.PLATFORM == 'ICE' else None,
+            scaler_eight_bit=self.data.CAPTURE_WIDTH > 4 and self.data.PLATFORM == 'MGK7MB', #TODO: generalise these for other platforms
+            prober_user_flags=False if self.data.PLATFORM == 'MGK7MB' else None,  # the flags overwrite the low nibble of wider captures
             scaler_rounding_mode=0,
             symmetric_saturation=False)
         self.logger.debug("Setup channelizer for testing scaler")
