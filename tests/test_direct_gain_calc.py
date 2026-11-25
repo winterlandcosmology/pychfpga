@@ -14,7 +14,6 @@ from pychfpga.calculate_gains import (
 from pychfpga.common.raw_data_packet_processor import RawDataPacketProcessor
 from pychfpga.common.state import State
 from pychfpga.raw_acq.fft_data_processor import FFTDataProcessor
-from pychfpga.raw_acq.raw_data_processor import _merge_fft_decoder_into_raw
 
 
 NBINS = GainCalc.NBINS
@@ -100,10 +99,17 @@ class _MockRawProcessor:
     )
 
 
+def _fft_processor(mock_raw):
+    """FFTDataProcessor as RawDataProcessor builds it: it reads the raw processor's config."""
+    proc = FFTDataProcessor(_DummyPacketReceiver(), mock_raw, config_getter=lambda: mock_raw.config)
+    proc.update_config()
+    return proc
+
+
 @pytest.fixture
 def fft_processor():
     mock_raw = _MockRawProcessor()
-    return FFTDataProcessor(_DummyPacketReceiver(), mock_raw, stream_ids=(10,))
+    return _fft_processor(mock_raw)
 
 
 def _start_fft_rms(proc, n_bins, n_frames):
@@ -159,34 +165,6 @@ def test_fft_rms_averages_multiple_frames(fft_processor):
     np.testing.assert_allclose(proc.fft_rms[0], expected_rms, rtol=1e-5)
 
 
-def test_merge_fft_decoder_into_raw_complex_format():
-    raw = State(
-        source=0,
-        capture_format=[
-            State(fmt_bus_width=16, fmt_data_width=16, fmt_is_complex=False, fmt_interleave_factor=1),
-            State(fmt_bus_width=16, fmt_data_width=16, fmt_is_complex=False, fmt_interleave_factor=1),
-        ],
-    )
-    fft = State(
-        source=1,
-        capture_format=[
-            None,
-            State(
-                fmt_bus_width=32,
-                fmt_data_width=32,
-                fmt_is_complex=True,
-                fmt_interleave_factor=2,
-                use_offset_encoding=True,
-            ),
-        ],
-    )
-    merged = _merge_fft_decoder_into_raw(raw, fft)
-    assert merged.source == 1
-    assert merged.capture_format[1].fmt_is_complex is True
-    assert merged.capture_format[1].fmt_interleave_factor == 2
-    assert merged.capture_format[1].use_offset_encoding is True
-
-
 def test_start_fft_rms_rejects_non_complex_decoder():
     mock_raw = _MockRawProcessor()
     mock_raw.config = State(
@@ -195,27 +173,28 @@ def test_start_fft_rms_rejects_non_complex_decoder():
             State(fmt_bus_width=16, fmt_data_width=16, fmt_is_complex=False, fmt_interleave_factor=1),
         ],
     )
-    proc = FFTDataProcessor(_DummyPacketReceiver(), mock_raw, stream_ids=(10,))
+    proc = _fft_processor(mock_raw)
     with pytest.raises(RuntimeError, match='complex capture_format'):
         asyncio.run(proc.start_fft_rms_async([10], target_gain_bank=0, number_of_frames=2))
 
 
-def test_direct_gain_caps_zero_rms_bins():
-    gc = DirectGainCalc(
-        channel_ids=[(0, 1, 0)],
-        stream_ids=[0],
-        n_bins=16,
-    )
-    rms = np.zeros((1, 16), dtype=np.float32)
-    rms[0, 5:10] = 500.0
+def test_direct_gain_interpolates_zero_rms_bins():
+    """Bins with no measured RMS are marked bad like DC (572d8712) and filled by the filter."""
+    n_bins = 1024
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[0], n_bins=n_bins, post_gain_bits=28)
+    rms = np.full((1, n_bins), 40.0) * (1 + 0.05 * np.random.default_rng(0).standard_normal(n_bins))
+    empty = [100, 101, 400, 700]
+    rms[0, empty] = 0.0
     gc.update_gains(np.array([0]), rms)
+
     gain_vec, glog = gc.get_gains()[(0, 1, 0)]
     assert glog == -1
-    assert np.isnan(gain_vec[0])  # DC masked
-    assert np.all(np.isfinite(gain_vec[1:]))
-    assert np.all(gain_vec[1:] > 0)
-    filtered, _ = gc.get_filtered_gains()
+    assert np.flatnonzero(np.isnan(gain_vec)).tolist() == [0] + empty  # DC and the empty bins
+    filtered, mask = gc.get_filtered_gains()
     filt_vec, _ = filtered[(0, 1, 0)]
+    assert mask[0, [0] + empty].all()
+    assert np.all(np.isfinite(filt_vec)) and np.all(filt_vec > 0)
+    np.testing.assert_allclose(filt_vec[empty], gc.target_full / 40.0, rtol=0.05)
     _ensure_scaler_float_encodable(filt_vec)  # must not raise
 
 
@@ -249,7 +228,7 @@ def test_fft_rms_accepts_ucap_split_frame_counts():
             State(fmt_bus_width=32, fmt_data_width=32, fmt_is_complex=True, fmt_interleave_factor=2),
         ],
     )
-    proc = FFTDataProcessor(_DummyPacketReceiver(), mock_raw, stream_ids=(10,))
+    proc = _fft_processor(mock_raw)
     n_bins = 8
     n_frames = 2
 
