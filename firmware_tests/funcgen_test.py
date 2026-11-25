@@ -512,6 +512,7 @@ class TestFuncgen(TestModule):
                                         mode=1,
                                         number_of_bursts = number_of_bursts,
                                         burst_period_in_frames = self.data.BURST_PERIOD,
+                                        keep_all_frames = True,  # same 4 * number_of_bursts frames as sim_data
                                         seed = seed)).astype(self.data.FG_DTYPE_SIGNED)
         plt.subplot(2,1,1)
         noise_psd, _ = plt.psd(data[0].ravel())
