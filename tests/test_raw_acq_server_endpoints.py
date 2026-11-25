@@ -5,6 +5,7 @@ _server helper they use.
 """
 import asyncio
 import logging
+import threading
 from types import SimpleNamespace
 
 from pychfpga.raw_acq.server import RawAcqAsyncRESTServer
@@ -40,6 +41,7 @@ def _receiver_with(processor):
     receiver.packet_current_processing_time = 0
     receiver.processing_errors = 0
     receiver.last_processing_error = None
+    receiver.lock = threading.RLock()  # set by RawAcqReceiver.__init__, held per batch
     return receiver
 
 

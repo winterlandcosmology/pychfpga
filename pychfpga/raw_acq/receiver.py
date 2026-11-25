@@ -104,15 +104,19 @@ class RawAcqReceiver(object):
         if not config:
             return
         sections = _data_config_sections(config)
-        self.data_config.update_from(sections)
+        # This runs on the REST thread. Hold the receiver lock, which process_packets holds for
+        # each batch, so a patch lands between batches: a batch decoded half with the old
+        # capture format and half with the new one fails ("could not broadcast").
+        with self.lock:
+            self.data_config.update_from(sections)
 
-        raw_proc = self.processors.get("raw")
-        if raw_proc is not None:
-            raw_proc.update_config()
+            raw_proc = self.processors.get("raw")
+            if raw_proc is not None:
+                raw_proc.update_config()
 
-        corr_proc = self.processors.get("corr")
-        if corr_proc is not None:
-            corr_proc.update_config()
+            corr_proc = self.processors.get("corr")
+            if corr_proc is not None:
+                corr_proc.update_config()
 
     def __repr__(self):
         return f'{self.__class__.__name__}({self.name})'
@@ -658,34 +662,36 @@ class RawAcqReceiver(object):
         if not self.n_stored:
             return
 
-        t0 = time.time()
+        # Decode the whole batch with one data config: update_config (REST thread) waits.
+        with self.lock:
+            t0 = time.time()
 
-        self.received_packets += self.n_stored
+            self.received_packets += self.n_stored
 
-        try:
-            raw = self.processors.get("raw")
-            if raw:
-                raw.process_udp_packets()
-            corr = self.processors.get("corr")
-            if corr:
-                t_corr = time.time()
-                corr.process_udp_packets()
-                corr.after_process_udp_packets(time.time() - t_corr)
-                corr.consume(corr.get_formatted_data())
-        except Exception as e:
-            # Drop this batch and keep the receive thread alive. Re-raising here used to end the
-            # thread while status() still reported the receiver as started.
-            self.processing_errors += 1
-            self.last_processing_error = repr(e)
-            self.log.exception(
-                f'{self!r}: process_packets: dropped a batch of {self.n_stored} packets '
-                f'({self.processing_errors} processing errors so far)')
-            return
+            try:
+                raw = self.processors.get("raw")
+                if raw:
+                    raw.process_udp_packets()
+                corr = self.processors.get("corr")
+                if corr:
+                    t_corr = time.time()
+                    corr.process_udp_packets()
+                    corr.after_process_udp_packets(time.time() - t_corr)
+                    corr.consume(corr.get_formatted_data())
+            except Exception as e:
+                # Drop this batch and keep the receive thread alive. Re-raising here used to end
+                # the thread while status() still reported the receiver as started.
+                self.processing_errors += 1
+                self.last_processing_error = repr(e)
+                self.log.exception(
+                    f'{self!r}: process_packets: dropped a batch of {self.n_stored} packets '
+                    f'({self.processing_errors} processing errors so far)')
+                return
 
-        t3 = time.time()
+            t3 = time.time()
 
-        self.packet_max_processing_time = max(t3 - t0, self.packet_max_processing_time)
-        self.packet_current_processing_time += t3 - t0
+            self.packet_max_processing_time = max(t3 - t0, self.packet_max_processing_time)
+            self.packet_current_processing_time += t3 - t0
 
     def flush(self, timeout=0.001, max_flush_time=2, verbose=0, **kwargs):
         """Clear packet buffer bookkeeping (UDPPacketReceiver-compatible signature).
