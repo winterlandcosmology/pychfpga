@@ -1490,6 +1490,11 @@ class FPGAMaster(object):
 
         # Start correlator data capture
         if corr_config and corr_config.enable:
+            # The raw-capture start and the final sync follow start_correlators within about
+            # a second; when one lands during a correlator readout it latches the overrun
+            # flag, which then marks every packet for the whole run (SN0516, 2026-11-25).
+            # Clear it once startup is done so it reports only overruns during data taking.
+            await self.fpgas.reset_correlator_overrun_async()
             self.log.info("Starting Correlator HDF5 data capture")
             await self.start_corr_hdf5_capture()
 

@@ -864,6 +864,21 @@ class chFPGAArrayMethods(ArrayMethods):
                                 verbose=verbose)
             await asyncio.sleep(0)
 
+    async def reset_correlator_overrun_async(self):
+        """Clear the sticky correlator overrun flag on every board that has one.
+
+        UCORR latches the flag when an integration ends while the previous one is still
+        being read out, and copies it into every packet until it is cleared. Startup steps
+        that follow ``start_correlators_async`` (the raw-capture start, the final sync) can
+        trigger it once. Boards whose correlator has no overrun flag (CORR44) or no
+        correlator are skipped.
+        """
+        for mb in self.ib:
+            corr = getattr(mb, 'CORR', None)
+            if hasattr(corr, 'reset_overrun'):
+                corr.reset_overrun()
+            await asyncio.sleep(0)
+
  
 
     #####################################################

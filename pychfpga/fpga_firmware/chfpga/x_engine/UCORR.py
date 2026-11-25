@@ -411,3 +411,7 @@ class UCORR(MMI):
         """Stop the correlator array from sending data."""
         self.SOFT_RESET = 1
 
+    def reset_overrun(self):
+        """Clear the sticky overrun flag (STATUS.OVERRUN and the FLAGS LSB of every packet)."""
+        self.pulse_bit("OVERRUN_RESET")
+
