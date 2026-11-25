@@ -606,104 +606,107 @@ class FPGAMaster(object):
             raise AttributeError('Noise injection settings are not yet '
                                  'supported for gain computations')
 
-        await self._configure_gain_scaler_capture(
-            targets=targets,
-            scaler_cap_data_type=scaler_cap_data_type,
-            capture_rate=capture_rate)
+        # Restore the normal raw-data capture however the calibration ends: a failure (e.g.
+        # an input with no usable RMS) used to leave the boards in the fast gain capture.
+        try:
+            await self._configure_gain_scaler_capture(
+                targets=targets,
+                scaler_cap_data_type=scaler_cap_data_type,
+                capture_rate=capture_rate)
 
-        server_channel_ids, server_stream_ids, _, _, sid_index_map = (
-            self._collect_gain_calc_server_maps(ib_chans))
+            server_channel_ids, server_stream_ids, _, _, sid_index_map = (
+                self._collect_gain_calc_server_maps(ib_chans))
 
-        first_ib, _ = next(iter(ib_chans))
-        n_bins = int(first_ib.fpga.NUMBER_OF_FREQUENCY_BINS)
+            first_ib, _ = next(iter(ib_chans))
+            n_bins = int(first_ib.fpga.NUMBER_OF_FREQUENCY_BINS)
 
-        if target_rms is None:
-            target_rms = 1.5 * np.sqrt(2)
-        first_ch = sorted(next(iter(ib_chans))[1])[0]
-        scaler_cfg = first_ib.fpga.chan[first_ch].SCALER.update_config()
-        # Validate before capturing: a multi-frame capture mode needs that many consecutive
-        # frames per burst, or raw_acq assembles spectra from unrelated frames.
-        interleave = int(scaler_cfg.capture_format.fmt_interleave_factor or 1)
-        burst = getattr(first_ib.fpga, '_capture_pkt_frames_per_burst', None)
-        if first_ib.fpga.CAPTURE_TYPE == 'PROBER' and burst is not None and int(burst) < interleave:
-            raise ValueError(
-                f'{self!r}: gain capture mode {scaler_cap_data_type!r} needs {interleave} frames per '
-                f'burst but the capture profile sends {burst}. Set '
-                f'fpga.raw_data_capture.frames_per_burst to {interleave} (or more) in the config.')
-        if post_gain_bits is None:
-            # Derive the scale from the capture just configured: the RMS is measured on the top
-            # fmt_data_width bits of the FFT (ICE fft_2x: 16 of 24 -> 28; CRS: 32 -> 44).
-            post_gain_bits = calculate_gains.post_gain_bits_for_capture(
-                scaler_cfg.capture_format.fmt_data_width,
-                output_bits=8 if scaler_cfg.eight_bit else 4)
-            self.log.info(f'{self!r}: *** Gain calculator : post_gain_bits={post_gain_bits} '
-                          f'(capture data width {scaler_cfg.capture_format.fmt_data_width})')
+            if target_rms is None:
+                target_rms = 1.5 * np.sqrt(2)
+            first_ch = sorted(next(iter(ib_chans))[1])[0]
+            scaler_cfg = first_ib.fpga.chan[first_ch].SCALER.update_config()
+            # Validate before capturing: a multi-frame capture mode needs that many consecutive
+            # frames per burst, or raw_acq assembles spectra from unrelated frames.
+            interleave = int(scaler_cfg.capture_format.fmt_interleave_factor or 1)
+            burst = getattr(first_ib.fpga, '_capture_pkt_frames_per_burst', None)
+            if first_ib.fpga.CAPTURE_TYPE == 'PROBER' and burst is not None and int(burst) < interleave:
+                raise ValueError(
+                    f'{self!r}: gain capture mode {scaler_cap_data_type!r} needs {interleave} frames per '
+                    f'burst but the capture profile sends {burst}. Set '
+                    f'fpga.raw_data_capture.frames_per_burst to {interleave} (or more) in the config.')
+            if post_gain_bits is None:
+                # Derive the scale from the capture just configured: the RMS is measured on the top
+                # fmt_data_width bits of the FFT (ICE fft_2x: 16 of 24 -> 28; CRS: 32 -> 44).
+                post_gain_bits = calculate_gains.post_gain_bits_for_capture(
+                    scaler_cfg.capture_format.fmt_data_width,
+                    output_bits=8 if scaler_cfg.eight_bit else 4)
+                self.log.info(f'{self!r}: *** Gain calculator : post_gain_bits={post_gain_bits} '
+                              f'(capture data width {scaler_cfg.capture_format.fmt_data_width})')
 
-        wait_time = min(
-            2.56e-6 * 2**(capture_rate + 1) * number_of_fft_averages / 2, 1.0)
+            wait_time = min(
+                2.56e-6 * 2**(capture_rate + 1) * number_of_fft_averages / 2, 1.0)
 
-        async def direct_gains(server, channel_ids, stream_ids):
-            self.log.info(
-                f'{self!r}: *** Gain calculator : Starting direct gain '
-                f'calculator process')
-            gc = calculate_gains.DirectGainCalc(
-                channel_ids=channel_ids,
-                stream_ids=stream_ids,
-                target_rms=target_rms,
-                post_gain_bits=post_gain_bits,
-                n_bins=n_bins)
-            await server.start_fft_rms(
-                stream_ids=stream_ids,
-                target_gain_bank=0,
-                number_of_frames=number_of_fft_averages)
-            while not gc.is_done():
+            async def direct_gains(server, channel_ids, stream_ids):
                 self.log.info(
-                    f'{self!r}: *** Gain calculator : waiting for averaged '
-                    f'FFT RMS data from raw acq')
-                await asyncio.sleep(wait_time)
-                sids, rms = await server.get_fft_rms()
-                if not sids:
-                    continue
-                self.log.info(
-                    f'{self!r}: *** Gain calculator : Got FFT RMS values '
-                    f'for {len(sids)} channels')
-                gc.update_gains(np.array(sids), np.array(rms))
-                self.gain_calc_metrics.add('fpga_gains_done', value=np.sum(gc.done))
-                for j, sid in enumerate(sids):
-                    if sid not in sid_index_map:
+                    f'{self!r}: *** Gain calculator : Starting direct gain '
+                    f'calculator process')
+                gc = calculate_gains.DirectGainCalc(
+                    channel_ids=channel_ids,
+                    stream_ids=stream_ids,
+                    target_rms=target_rms,
+                    post_gain_bits=post_gain_bits,
+                    n_bins=n_bins)
+                await server.start_fft_rms(
+                    stream_ids=stream_ids,
+                    target_gain_bank=0,
+                    number_of_frames=number_of_fft_averages)
+                while not gc.is_done():
+                    self.log.info(
+                        f'{self!r}: *** Gain calculator : waiting for averaged '
+                        f'FFT RMS data from raw acq')
+                    await asyncio.sleep(wait_time)
+                    sids, rms = await server.get_fft_rms()
+                    if not sids:
                         continue
-                    bix = sid_index_map[sid]
-                    cid = channel_ids[bix]
-                    self.gain_calc_metrics.add(
-                        'fpga_gain_calc_rms',
-                        stream_id=sid, channel_id=cid,
-                        value=np.mean(np.array(rms)[j, 1:]))
-                    self.gain_calc_metrics.add(
-                        'fpga_gain_calc_percent_complete',
-                        stream_id=sid, channel_id=cid,
-                        value=gc.percent_done())
+                    self.log.info(
+                        f'{self!r}: *** Gain calculator : Got FFT RMS values '
+                        f'for {len(sids)} channels')
+                    gc.update_gains(np.array(sids), np.array(rms))
+                    self.gain_calc_metrics.add('fpga_gains_done', value=np.sum(gc.done))
+                    for j, sid in enumerate(sids):
+                        if sid not in sid_index_map:
+                            continue
+                        bix = sid_index_map[sid]
+                        cid = channel_ids[bix]
+                        self.gain_calc_metrics.add(
+                            'fpga_gain_calc_rms',
+                            stream_id=sid, channel_id=cid,
+                            value=np.mean(np.array(rms)[j, 1:]))
+                        self.gain_calc_metrics.add(
+                            'fpga_gain_calc_percent_complete',
+                            stream_id=sid, channel_id=cid,
+                            value=gc.percent_done())
 
-            filtered_gains, mask = gc.get_filtered_gains()
-            if channel_ids:
-                cid = channel_ids[0]
-                ib = self.fpgas.get_iceboard_from_id((cid[0], cid[1]))
-                filtered_gains = {
-                    chan_id: (gain_vec, glog)
-                    for chan_id, (gain_vec, glog) in filtered_gains.items()
-                }
-            await self.fpgas.set_gains_async(gains=filtered_gains, bank=0, when='now')
-            self.log.info(
-                f'{self!r}: *** Gain calculator : Finished computing direct '
-                f'gains for {len(filtered_gains)} channels.')
+                filtered_gains, mask = gc.get_filtered_gains()
+                if channel_ids:
+                    cid = channel_ids[0]
+                    ib = self.fpgas.get_iceboard_from_id((cid[0], cid[1]))
+                    filtered_gains = {
+                        chan_id: (gain_vec, glog)
+                        for chan_id, (gain_vec, glog) in filtered_gains.items()
+                    }
+                await self.fpgas.set_gains_async(gains=filtered_gains, bank=0, when='now')
+                self.log.info(
+                    f'{self!r}: *** Gain calculator : Finished computing direct '
+                    f'gains for {len(filtered_gains)} channels.')
 
-        await asyncio.gather(*[
-            direct_gains(
-                raw_acq_server,
-                server_channel_ids[raw_acq_server_name],
-                server_stream_ids[raw_acq_server_name])
-            for raw_acq_server_name, raw_acq_server in self.raw_acq.items()])
-
-        await self.set_fpga_data_capture(targets=targets, source=None)
+            await asyncio.gather(*[
+                direct_gains(
+                    raw_acq_server,
+                    server_channel_ids[raw_acq_server_name],
+                    server_stream_ids[raw_acq_server_name])
+                for raw_acq_server_name, raw_acq_server in self.raw_acq.items()])
+        finally:
+            await self.set_fpga_data_capture(targets=targets, source=None)
 
         if save_gains:
             self.log.info(f'{self!r}: *** Gain calculator : saving gains')

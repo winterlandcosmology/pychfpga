@@ -612,6 +612,8 @@ class DirectGainCalc(GainCalc):
     floating-point gain mode on the SCALER (no separate post-scaler tracking).
     """
 
+    MIN_USABLE_BINS = 16  # iterative_poly_filter fits up to degree 15
+
     def __init__(
             self,
             channel_ids,
@@ -691,6 +693,21 @@ class DirectGainCalc(GainCalc):
 
         ix_done = ix[self.done[ix]]
         signal = self.gains[ix_done].astype(np.float64)
+
+        # Validate every channel before filtering: the RFI fit reaches polynomial degree 15, so
+        # it needs at least 16 usable bins. With none (a dead input) np.ma.polyfit raised a
+        # TypeError for all channels at once; with a few the fit was garbage and the channel
+        # silently got gain 1.0.
+        n_usable = np.isfinite(signal).sum(axis=-1)
+        unusable = [tuple(self.channel_ids[j]) for j, n in zip(ix_done, n_usable)
+                    if n < self.MIN_USABLE_BINS]
+        if unusable:
+            raise ValueError(
+                f'{self!r}: no usable RMS on channel(s) {unusable}: fewer than '
+                f'{self.MIN_USABLE_BINS} of {signal.shape[-1]} bins have a measurable RMS. '
+                f'Check that these inputs carry a signal (ADC, cabling, funcgen); no gains '
+                f'were computed.')
+
         filtered_masked = self.iterative_poly_filter(signal)
         in_arr = signal.copy()
         in_arr[filtered_masked.mask] = filtered_masked[filtered_masked.mask]
