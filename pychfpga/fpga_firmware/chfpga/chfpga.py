@@ -3309,6 +3309,10 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             source_index, _ = self.UCAP.normalize_source(source)
         else:
             source_index, _ = prober.PROBER.normalize_source(source)
+        if self.CAPTURE_TYPE == 'PROBER':
+            # Validate before any register write: a request refused part-way through would
+            # leave the board with some channels already reconfigured.
+            prober.PROBER.check_frames_per_burst(frames_per_burst)
  
         if verbose:
             self.logger.debug(
@@ -3333,59 +3337,61 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         reset_state = self.get_chan_reset()
 
         self.set_chan_reset(1)
+        try:
+            if self.CAPTURE_TYPE == 'UCAP':
+                self.UCAP.start_data_capture(
+                    source=source,
+                    mode=mode,
+                    channels=channels,
+                    periods=[burst_period_in_frames - 1, burst_period_in_frames - 1],
+                    send_delay=send_delay,
+                )
+                self.config.channels = tuple(self._normalize_channels(channels))
+                self.UCAP.USER_RESET = 0
+                self._capture_pkt_frames_per_burst = None
 
+            elif self.CAPTURE_TYPE =='PROBER':
+                self._capture_pkt_frames_per_burst = frames_per_burst
 
-        if self.CAPTURE_TYPE == 'UCAP':
-            self.UCAP.start_data_capture(
-                source=source,
-                mode=mode,
-                channels=channels,
-                periods=[burst_period_in_frames - 1, burst_period_in_frames - 1],
-                send_delay=send_delay,
-            )
-            self.config.channels = tuple(self._normalize_channels(channels))
-            self.UCAP.USER_RESET = 0
-            self._capture_pkt_frames_per_burst = None
+                frames_per_second = frames_per_burst * 1.0 / self.FRAME_PERIOD / burst_period_in_frames
+                packet_size_in_bits = (self.FRAME_LENGTH + 10 + 42) * 8  # 10 header bytes, 42 Ethernet/IP/UDP overhead
+                self.logger.debug('\n'.join((
+                    f'{self!r}: Data rates are:',
+                    f'    1 board, 1 channel: {frames_per_second * packet_size_in_bits / 1e6:.3f} Mbits/s',
+                    f'    1 board, {len(channels)} channels: {len(channels) * frames_per_second * packet_size_in_bits / 1e6:.3f} Mbit/s',
+                    f'    1 crate: {16 * 16 * frames_per_second * packet_size_in_bits / 1e6:.3f} Mbits/s'
+                    )))
 
-        elif self.CAPTURE_TYPE =='PROBER':
-            self._capture_pkt_frames_per_burst = frames_per_burst
+                if channels is None:
+                    channels = self.default_channels
 
-            frames_per_second = frames_per_burst * 1.0 / self.FRAME_PERIOD / burst_period_in_frames
-            packet_size_in_bits = (self.FRAME_LENGTH + 10 + 42) * 8  # 10 header bytes, 42 Ethernet/IP/UDP overhead
-            self.logger.debug('\n'.join((
-                f'{self!r}: Data rates are:',
-                f'    1 board, 1 channel: {frames_per_second * packet_size_in_bits / 1e6:.3f} Mbits/s',
-                f'    1 board, {len(channels)} channels: {len(channels) * frames_per_second * packet_size_in_bits / 1e6:.3f} Mbit/s',
-                f'    1 crate: {16 * 16 * frames_per_second * packet_size_in_bits / 1e6:.3f} Mbits/s'
-                )))
+                # Do not limit the transfer rate
+                self.GPIO.HOST_FRAME_READ_RATE = 5
 
-            if channels is None:
-                channels = self.default_channels
+                # Stop data capture on *ALL* channels
+                for chan in self.get_channelizers():
+                    chan.PROBER.RESET = 1
+                for chan in self.get_channelizers(channels):
+                    chan.PROBER.set_sub_period(23)  # disable sub period
+                    chan.PROBER.set_data_source(source)
+                    chan.PROBER.config_capture(
+                        frames_per_burst=frames_per_burst,
+                        burst_period=burst_period_in_frames,
+                        offset=offset,
+                        send_delay=send_delay)
+                    ch = chan.chan_number
+                    action = ('Disabling', 'Enabling')[ch in channels]
+                    self.logger.debug(f'{self!r}: {action} raw data capture on channel {ch}')
+                    chan.PROBER.RESET = 0
 
-            # Do not limit the transfer rate
-            self.GPIO.HOST_FRAME_READ_RATE = 5
+                self.config.channels = tuple(self._normalize_channels(channels))
 
-            # Stop data capture on *ALL* channels
-            for chan in self.get_channelizers():
-                chan.PROBER.RESET = 1
-            for chan in self.get_channelizers(channels):
-                chan.PROBER.set_sub_period(23)  # disable sub period
-                chan.PROBER.set_data_source(source)
-                chan.PROBER.config_capture(
-                    frames_per_burst=frames_per_burst,
-                    burst_period=burst_period_in_frames,
-                    offset=offset,
-                    send_delay=send_delay)
-                ch = chan.chan_number
-                action = ('Disabling', 'Enabling')[ch in channels]
-                self.logger.debug(f'{self!r}: {action} raw data capture on channel {ch}')
-                chan.PROBER.RESET = 0
-
-            self.config.channels = tuple(self._normalize_channels(channels))
-
-        # ** line below no longer supported by firmware *** enables data transmission if continuous mode is selected
-        self.set_trig(1)
-        self.set_chan_reset(reset_state)
+            # ** line below no longer supported by firmware *** enables data transmission if continuous mode is selected
+            self.set_trig(1)
+        finally:
+            # Restore the channelizer reset even if the configuration fails part-way. A reset left
+            # asserted freezes the channelizers, and every later capture on the board waits forever.
+            self.set_chan_reset(reset_state)
 
     def set_data_capture(self, channels=None, sub_period=23, source='adc'):
         """ Set the dynamic data capture parameters that can be changed on the
