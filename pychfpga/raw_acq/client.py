@@ -81,7 +81,9 @@ class RawAcqAsyncRESTClient(AsyncRESTClient):
         return result
 
     async def update_config(self, config):
-        return await self.post('update-config', **config)
+        # Send the patch nested: posted as keywords, its 'raw' section collided with
+        # wtl's post(raw=...) flag and was never sent.
+        return await self.post('update-config', config=config)
 
     async def get_packets(self):
         data = await self.get('get-packets')

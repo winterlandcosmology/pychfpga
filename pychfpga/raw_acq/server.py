@@ -106,9 +106,10 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
         return "stopped receiver"
 
     @endpoint('update-config')
-    async def update_config(self, **config):
+    async def update_config(self, config=None, **kwargs):
+        # The client sends the patch nested under `config`; flat sections are still accepted.
         self.log.info(f'{self!r}: received config update')
-        self.receiver.update_config(config)
+        self.receiver.update_config(config, **kwargs)
         return dict(
             adc_configured=self.receiver.processors.get("adc") is not None,
             fft_configured=self.receiver.processors.get("fft") is not None,
