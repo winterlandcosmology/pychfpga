@@ -620,7 +620,11 @@ class TestCTShuffle256(TestModule):
         then requires: CB2's PACKET_ERROR_CTR counts, CB3's tracks it (its
         SHUFFLE_FLAGS_MASK includes CB2's summary bits), and the GPU-visible
         packet trailer carries bit 28 (CB2 missing/short summary) plus
-        per-CB2-input-lane bits (12-27) naming the dropped lanes. The window
+        per-CB2-input-lane bits (12-27) naming the dropped lanes. Whether a
+        frame is dropped depends on that frame's skew, so on some days only
+        about half the packets are flagged, in runs (crate 030, 2026-11-25:
+        254/468, longest clean run 5): 20 packets are read and at least one
+        must be flagged. The window
         is restored in a finally and both counters must then stay zero -
         proving the deliberate errors leave no residue.
         '''
@@ -656,12 +660,13 @@ class TestCTShuffle256(TestModule):
             assert cb3 > 0, \
                 f"CB3 PACKET_ERROR_CTR did not track CB2's ({cb3} vs {cb2}): " \
                 f"CB2 summary bits are not propagating through the trailer"
-            ts, raw, counts, geometry = await self._capture(mb, 0, ncap=2, format='32')
+            ts, raw, counts, geometry = await self._capture(mb, 0, ncap=20, format='32')
             words = raw[:, 0, :].astype(np.int64) & 0xFFFFFFFF
             trailers = [int(words[p, -1]) for p in range(words.shape[0])]
-            logger.info(f"[slot {mb.slot}] trailers under deliberate drops: "
-                        f"{[hex(t) for t in trailers]}")
             flagged = [t for t in trailers if t]
+            logger.info(f"[slot {mb.slot}] trailers under deliberate drops "
+                        f"({len(flagged)}/{len(trailers)} flagged): "
+                        f"{[hex(t) for t in trailers]}")
             assert flagged, \
                 f"counters count but no captured trailer carries error bits: " \
                 f"{[hex(t) for t in trailers]}"
