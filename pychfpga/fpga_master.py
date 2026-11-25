@@ -371,6 +371,10 @@ class FPGAMaster(object):
         capture_source = capture_source or conf.capture_source
         capture_rate = capture_rate or conf.baseline_capture_rate
         tmux_factor = tmux_factor or conf.tmux_factor
+        # Frames per capture burst (default 1). Gain calibration in a multi-frame scaler
+        # capture mode (fft_2x needs 2, fft_full 4 on ICE) needs it here: this static profile
+        # is set before the final sync, and the gain step cannot change it.
+        frames_per_burst = conf.get('frames_per_burst', 1)
         capture_period = (1 / capture_rate) if capture_rate else 0 #Py3: guaranteed to be a float
 
         for server_name, ibs in self.raw_acq_ibs.items():
@@ -386,7 +390,8 @@ class FPGAMaster(object):
                     f'send_delay={send_delay}')
 
                 if capture_period:
-                    ib.start_data_capture(period=capture_period, source=capture_source, send_delay=send_delay)
+                    ib.start_data_capture(period=capture_period, source=capture_source, send_delay=send_delay,
+                                          frames_per_burst=frames_per_burst)
                 else:
                     ib.stop_data_capture()
 
@@ -616,6 +621,15 @@ class FPGAMaster(object):
             target_rms = 1.5 * np.sqrt(2)
         first_ch = sorted(next(iter(ib_chans))[1])[0]
         scaler_cfg = first_ib.fpga.chan[first_ch].SCALER.update_config()
+        # Validate before capturing: a multi-frame capture mode needs that many consecutive
+        # frames per burst, or raw_acq assembles spectra from unrelated frames.
+        interleave = int(scaler_cfg.capture_format.fmt_interleave_factor or 1)
+        burst = getattr(first_ib.fpga, '_capture_pkt_frames_per_burst', None)
+        if first_ib.fpga.CAPTURE_TYPE == 'PROBER' and burst is not None and int(burst) < interleave:
+            raise ValueError(
+                f'{self!r}: gain capture mode {scaler_cap_data_type!r} needs {interleave} frames per '
+                f'burst but the capture profile sends {burst}. Set '
+                f'fpga.raw_data_capture.frames_per_burst to {interleave} (or more) in the config.')
         if post_gain_bits is None:
             # Derive the scale from the capture just configured: the RMS is measured on the top
             # fmt_data_width bits of the FFT (ICE fft_2x: 16 of 24 -> 28; CRS: 32 -> 44).
