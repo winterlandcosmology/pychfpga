@@ -24,7 +24,7 @@ class TestFFT(TestModule):
             'adc_bits': 8,
             'n_inputs': 4,
             'fft_shift': 1984,
-            'capture_right_shift': 5,
+            'capture_right_shift': 0,
             'capture_period': 0.01,
             'output_dtype': np.int32,
             'scaler_eight_bit': True,
