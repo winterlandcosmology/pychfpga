@@ -450,3 +450,17 @@ def test_single_frame_spectrum_gives_the_target_output_rms(seed):
     rms = np.abs(30.0 * (rng.standard_normal(n_bins) + 1j * rng.standard_normal(n_bins)) / np.sqrt(2))
     gc, gains = _filtered_gain(rms)
     assert _output_rms_over_target(gc, gains, rms) == pytest.approx(1.0, abs=0.15)
+
+
+def test_fft_rms_keeps_full_precision_for_large_values(fft_processor):
+    """Power sums are float64 (ported from vb/hirax/ct 774d180b): with float32 sums, 100 frames
+    of a 3,000,001-count bin (CRS 32-bit capture range) came out several counts off."""
+    proc = fft_processor
+    n_bins, n_frames = 4, 100
+    _start_fft_rms(proc, n_bins, n_frames)
+    value = 3_000_001.0
+    spectra = np.full((n_frames, 1, n_bins), value + 0j, dtype=np.complex64)
+    _emit_complex_frames(proc, spectra)
+
+    assert proc.fft_rms_done[0]
+    np.testing.assert_allclose(proc.fft_rms[0], value, rtol=0, atol=0.5)

@@ -187,8 +187,9 @@ class FFTDataProcessor:
         self.fft_rms_done = np.zeros(nchan, dtype=np.int8)
         self.fft_target_bank = np.zeros(nchan, dtype=np.int8)
         # Running sum of re^2+im^2 per bin (float32 for bandwidth / CPU efficiency)
-        self.fft_power_sum = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
-        self.fft_power_current = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
+        # float64: the running sum of |re + 1j*im|**2 over many frames keeps full precision
+        self.fft_power_sum = np.zeros((nchan, self._fft_n_bins), dtype=np.float64)
+        self.fft_power_current = np.zeros((nchan, self._fft_n_bins), dtype=np.float64)
         self.fft_n_frames = np.zeros(nchan, dtype=np.int32)
         self.fft_rms_average = np.zeros(nchan, dtype=np.int32) + 100
         self.fft_rms = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
@@ -210,8 +211,8 @@ class FFTDataProcessor:
         row = np.asarray(row).reshape(-1)
         if not np.iscomplexobj(row):
             raise TypeError('FFT RMS acquisition expects complex spectra from the data formatter')
-        re = row.real
-        im = row.imag
+        re = row.real.astype(np.float64, copy=False)
+        im = row.imag.astype(np.float64, copy=False)
         return re * re + im * im
 
     def _feed_logical_spectrum(self, cix, row):
