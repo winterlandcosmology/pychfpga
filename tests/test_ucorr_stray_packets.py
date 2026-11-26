@@ -10,7 +10,9 @@ the 4 assembly rows: 16 records per firmware integration and 4 firmware integrat
 emitted integration (expected_packets 64). Each datagram here carries one record; the merge
 branch's receiver also accepts up to FRAMES_PER_PACKET records per datagram.
 """
-import logging
+import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -136,25 +138,36 @@ def test_strays_before_the_first_emit_are_purged():
     assert s.proc.n_ts <= s.proc.max_timestamps and int(s.proc.ts_array[:s.proc.n_ts].max()) < START + 100
 
 
-def test_real_forward_jump_is_followed(monkeypatch):
+def test_real_forward_jump_is_followed():
     # Data lost for 50 integrations (longer than the window): the stream must resume, not stall.
-    # Capture the module logger directly: other tests reconfigure logging globally.
-    logger = logging.getLogger('pychfpga.common.ucorr_packet_processor')
+    s = Stream()
     messages = []
-    handler = logging.Handler()
-    handler.emit = lambda record: messages.append(record.getMessage())
-    monkeypatch.setattr(logger, 'disabled', False)
-    monkeypatch.setattr(logger, 'level', logging.WARNING)
-    logger.addHandler(handler)
-    try:
-        s = Stream()
-        s.integrations(START, START + 3)
-        s.integrations(START + 50, START + 55)
-    finally:
-        logger.removeHandler(handler)
+    s.proc.log = type('L', (), {'warning': lambda self, m: messages.append(m),
+                                'info': lambda self, m: None, 'debug': lambda self, m: None})()
+    s.integrations(START, START + 3)
+    s.integrations(START + 50, START + 55)
     assert any('jumped' in m for m in messages)
     after = [(i, c) for i, c in s.emitted if i >= START + 50]
     assert after and all(c == 64 for i, c in after[1:])  # first one may lack the jump burst
+
+
+def test_jump_is_logged_after_raw_acq_logging_setup():
+    """raw_acq calls wtl's setup_basic_logging after importing the processors; that disables the
+    loggers that exist at that point, which silenced a module-level logger. Run in a subprocess:
+    the setup changes global logging state."""
+    code = (
+        "import sys; sys.path.insert(0, 'tests')\n"
+        "import test_ucorr_stray_packets as t\n"
+        "from wtl import log\n"
+        "log.setup_basic_logging('DEBUG')\n"
+        "s = t.Stream()\n"
+        "s.integrations(t.START, t.START + 3)\n"
+        "s.integrations(t.START + 50, t.START + 55)\n"
+    )
+    run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert 'jumped' in run.stdout + run.stderr
 
 
 def test_incomplete_integrations_are_counted_and_logged():

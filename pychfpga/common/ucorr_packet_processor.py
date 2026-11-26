@@ -1,6 +1,5 @@
 """UCORR UDP packet processor."""
 
-import logging
 import math
 import time
 import warnings
@@ -8,10 +7,10 @@ from typing import Optional
 
 import numpy as np
 
+from wtl import log
+
 from .packet_processor_base import PacketProcessorBase
 from .state import State
-
-logger = logging.getLogger(__name__)
 
 class UCorrPacketProcessor(PacketProcessorBase):
     """
@@ -70,6 +69,11 @@ class UCorrPacketProcessor(PacketProcessorBase):
             raise TypeError("config_getter is required")
         self._config_getter = config_getter
         self.config = None
+        # A logger made now, not at import: raw_acq's logging setup (wtl setup_basic_logging,
+        # dictConfig) disables every logger that exists when it runs, which silenced a
+        # module-level one. Subclasses (CorrDataProcessor) may already have set theirs.
+        if not hasattr(self, 'log'):
+            self.log = log.get_logger(self)
         self.NCHAN = None
         self.NCLK = None
         self.CORR_ID = np.uint16(0)
@@ -495,7 +499,7 @@ class UCorrPacketProcessor(PacketProcessorBase):
             self._future_streak += n_future
             if self._future_streak >= self.NPROD_PER_ARRAY:
                 new_start = self.pkt_ts[:m][future].min()
-                logger.warning(
+                self.log.warning(
                     f"UCorrPacketProcessor: correlator data jumped from integration "
                     f"{int(self._last_emitted_ts)} to {int(new_start)}; following it.")
                 self._last_emitted_ts = new_start - np.uint64(1)
@@ -524,7 +528,7 @@ class UCorrPacketProcessor(PacketProcessorBase):
 
     def on_ts_overflow(self, dropped: int) -> None:
         """Log when integration keys are dropped because the buffer is full."""
-        logger.warning(f"UCorrPacketProcessor: {dropped} integration(s) fell out of the buffer.")
+        self.log.warning(f"UCorrPacketProcessor: {dropped} integration(s) fell out of the buffer.")
 
     def init_dest_rows(self, n_ts, cix, carry_tix):
         """Relocate carryover rows to their new rows and zero the rest.
