@@ -3080,8 +3080,21 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
             socket.socket(): a UDP socket.
         """
+        requested_port = port_number
         if port_number is None:
             port_number = await self.get_local_data_port_number_async()
+        # The data socket must not share the MMI control port (ICE UDP): data packets would then
+        # land on the control socket and hide command replies. A port read back from the FPGA
+        # (port_number=None) may be stale; pick a new one. An explicit request is refused.
+        if (self.BSB_TRANSPORT == self.BSB_TRANSPORT_UDP and port_number
+                and port_number == self.local_control_port_number):
+            if requested_port:
+                raise ValueError(
+                    f'Data port {port_number} is already used by the FPGA MMI control socket')
+            self.logger.warning(
+                f'{self!r}: FPGA data destination port {port_number} matches '
+                'the MMI control port; selecting a new data port')
+            port_number = 0
 
         opened_sockets = __main__.__dict__.setdefault('__opened_sockets__', {})
 
