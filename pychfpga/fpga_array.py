@@ -1799,7 +1799,11 @@ class FPGAArray(object):
                 - (0, 3, 2) # crate 0, slot 3, lane/channel 2
         """
         if board_ids is None:
-            return self.ib
+            if lane_type is None:
+                return self.ib
+            # All boards and all their lanes, as the {board: lanes} dict that a lane_type request
+            # returns (returning the board list here made callers iterate (index, board) pairs).
+            board_ids = [('*',)]
 
         iceboards = {}  # List of matching iceboards and corresponding lane/channels
         for board_id in board_ids:
