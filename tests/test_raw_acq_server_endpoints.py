@@ -1,7 +1,7 @@
 """raw_acq receive thread survives processing errors, and status reports it.
 
 Restored from vb/hirax/ct (5f050db8): the two receive-thread tests and the
-_server helper they use.
+_server helper they use. The get-rms tests are ported from vb/hirax/ct (efbd44ff).
 """
 import asyncio
 import logging
@@ -17,6 +17,27 @@ def _server(receiver):
     server.log = logging.getLogger('test')
     server.address, server.port = '', 54322  # used by repr()
     return server
+
+
+class _FakeADC:
+    async def get_adc_rms_async(self):
+        return [((0, 8, 0), 12.5, 0.48), ((0, 8, 1), 12.5, 0.42)]
+
+
+def test_get_rms_reads_the_adc_processor_under_raw():
+    receiver = SimpleNamespace(
+        processors={"raw": SimpleNamespace(adc=_FakeADC()), "corr": object()},
+        is_running=lambda: True)
+
+    result = asyncio.run(_server(receiver).get_rms())
+
+    assert result == dict(rms=[((0, 8, 0), 12.5, 0.48), ((0, 8, 1), 12.5, 0.42)])
+
+
+def test_get_rms_is_empty_when_the_receiver_is_not_running():
+    assert asyncio.run(_server(None).get_rms()) == dict(rms=[])
+    stopped = SimpleNamespace(processors={}, is_running=lambda: False)
+    assert asyncio.run(_server(stopped).get_rms()) == dict(rms=[])
 
 
 class _RaisingOnceProcessor:

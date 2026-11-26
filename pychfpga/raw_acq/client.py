@@ -96,6 +96,10 @@ class RawAcqAsyncRESTClient(AsyncRESTClient):
             target_gain_bank=target_gain_bank,
             number_of_frames=number_of_frames)
 
+    async def get_rms(self):
+        """Return the latest averaged ADC RMS as a list of (chan_id, timestamp, rms)."""
+        return (await self.get('get-rms'))['rms']
+
     async def get_fft_rms(self):
         ix, rms = await self.get('get-fft-rms')
         return (ix, rms)
