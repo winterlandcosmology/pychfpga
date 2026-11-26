@@ -710,10 +710,9 @@ class RawAcqReceiver(object):
         """
         self.n_stored = 0
         self.pkt_len[:] = 0
-        for key, proc in self.processors.items():
-            if proc is not None:
-                proc.flush()
-                proc.skip_first_incomplete = True
+        # Processor.flush() calls back into its packet receiver (this one), so flushing the
+        # processors here recursed without end. They flush themselves, and set
+        # skip_first_incomplete, when they are flushed (RawDataProcessor.flush).
         return 0
 
     async def get_metrics_async(self):
