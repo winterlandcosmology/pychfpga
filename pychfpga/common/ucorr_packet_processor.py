@@ -578,6 +578,14 @@ class UCorrPacketProcessor(PacketProcessorBase):
             self.overrun_row[:n][tix_to_clear] = 0
         self.profile["init_dest_s"] += time.perf_counter() - t0
 
+    @staticmethod
+    def _accumulate(acc, dest, values, repeated):
+        """``acc[dest] += values``, also correct when ``dest`` repeats (``repeated``)."""
+        if repeated:
+            np.add.at(acc, dest, values)
+        else:
+            acc[dest] += values
+
     def store_packets(self, bix: np.ndarray, tix: np.ndarray) -> None:
         """Accumulate correlation products from valid packets into ``acc_re`` / ``acc_im``."""
         # integrate the packets into the accumulators
@@ -610,16 +618,20 @@ class UCorrPacketProcessor(PacketProcessorBase):
         #   imag: bits 17:0  of buf_data_l  -> shift<<14 then >>14 sign-extends from bit 31.
         np.left_shift(self.buf_data_h[p_idx, s_idx], 4, out=temp32)
         np.right_shift(temp32, 14, out=temp32)
-        # Fancy-index += matches the original behavior; relies on (tix, bin_set, corr, bin) tuples
-        # being unique within a single batch (one frame per (corr,bin) per soft integration).
-        self.acc_re[tix, bin_set, corr, bin_] += temp32
+        # With soft_integ_period > 1 one batch can hold several firmware integrations of the same
+        # row, so a (tix, bin_set, corr, bin) destination can repeat. Fancy-index += keeps only one
+        # of the repeated writes; np.add.at keeps all but is ~13x slower, so it is used only for a
+        # batch that has repeats.
+        dest = (tix, bin_set, corr, bin_)
+        repeated = np.unique(np.ravel_multi_index(dest, self.acc_re.shape[:4])).size < len(bix)
+        self._accumulate(self.acc_re, dest, temp32, repeated)
 
         np.left_shift(self.buf_data_l[p_idx, s_idx], 14, out=temp32)
         np.right_shift(temp32, 14, out=temp32)
         # Firmware products flagged in conj_map are X_j conj(X_i): negate imag to the V_ij = X_i conj(X_j) convention
         if self.conj_map is not None:
             np.negative(temp32, out=temp32, where=self.conj_map[corr, bin_])
-        self.acc_im[tix, bin_set, corr, bin_] += temp32
+        self._accumulate(self.acc_im, dest, temp32, repeated)
 
         # Sat counters: bit 0x20 = real saturation, bit 0x10 = imag saturation.
         # Copy into ``temp32`` first: ``temp32 = sat_pkt`` only aliases, so the
@@ -628,11 +640,11 @@ class UCorrPacketProcessor(PacketProcessorBase):
         temp32[:] = sat_pkt
         np.bitwise_and(temp32, 0x20, out=temp32)
         np.right_shift(temp32, 5, out=temp32)
-        self.sat[tix, bin_set, corr, bin_, :, 0] += temp32
+        self._accumulate(self.sat[..., 0], dest, temp32, repeated)
         temp32[:] = sat_pkt
         np.bitwise_and(temp32, 0x10, out=temp32)
         np.right_shift(temp32, 4, out=temp32)
-        self.sat[tix, bin_set, corr, bin_, :, 1] += temp32
+        self._accumulate(self.sat[..., 1], dest, temp32, repeated)
 
         np.add.at(self.raw_data_count, tix, 1)
         self.profile["store_s"] += time.perf_counter() - t0
