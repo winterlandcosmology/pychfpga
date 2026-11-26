@@ -162,8 +162,10 @@ class TestFuncgen(TestModule):
         """
         logger = self.get_logger()
         logger.debug("Starting data capture for one period")
-        self.board.start_data_capture(period=1)
+        self.board.start_data_capture(period=1, source='funcgen')
         receiver = await self.get_data_receiver()
+        receiver.flush()
+        self.board.sync()
         logger.debug("Reading raw frames")
         ts, data, count = receiver.read_raw_frames(1, source=0)
         logger.info(f"Expected {len(count[0])} packets, received {np.sum(count[0])}.")
