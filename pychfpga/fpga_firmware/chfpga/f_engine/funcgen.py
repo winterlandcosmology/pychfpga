@@ -493,6 +493,10 @@ class FUNCGEN(MMI):
             self.set_function('ramp')
         else:
             self.set_data_source('adc')  # use the ADC data
+        # The output shifts apply to the ADC data too and survive everything but a reprogram, so
+        # restore the firmware defaults (no shift): a previous session's shift (e.g. the
+        # funcgen-noise right_shift=2) otherwise stays in force after init.
+        self.set_output_shifting(left_shift=0, right_shift=0)
 
         board_cfg = self.fpga.config
 
