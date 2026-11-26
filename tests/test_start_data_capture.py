@@ -20,6 +20,7 @@ sys.modules.setdefault("matplotlib", matplotlib_stub)
 sys.modules.setdefault("matplotlib.pyplot", matplotlib_pyplot_stub)
 
 from pychfpga.fpga_firmware.chfpga.chfpga import chFPGA
+from pychfpga.fpga_firmware.chfpga.f_engine.ucap import UCAP
 
 N_CHAN = 4
 
@@ -96,3 +97,88 @@ def test_valid_capture_configures_every_channel_and_releases_reset():
     for chan in board.chan.values():
         assert chan.PROBER.RESET == 0
         assert ("source", "funcgen") in chan.PROBER.writes
+
+
+# Validation before any write, ported from vb/hirax/ct (4d0533f9, 9d84c23a): each of these
+# requests used to reach the hardware (or fail part-way through the channels).
+@pytest.mark.parametrize("kwargs, match", [
+    (dict(period=0.1, burst_period_in_seconds=0.1), "only one of period"),
+    (dict(period=-0.1), "period must be non-negative"),
+    (dict(burst_period_in_frames=2**24), "burst period must be less than"),
+    (dict(period=0.1, offset=8192), "offset must be between zero and 8191"),
+    (dict(period=0.1, offset=-1), "offset must be between zero and 8191"),
+    (dict(period=0.1, send_delay=70000), "send_delay must be between zero and 65535"),
+    (dict(period=0.1, mode=4), "mode must be between zero and three"),
+    (dict(period=0.1, channels=[0, 0]), "must not contain duplicates"),
+    (dict(period=0.1, channels=[0, 9]), "Unknown capture channel: 9"),
+    (dict(period=0.1, channels=[]), "At least one capture channel"),
+    (dict(period=0.001, send_delay=60000), "PROBER capture-buffer capacity"),
+])
+def test_invalid_capture_request_is_refused_before_any_write(kwargs, match):
+    board = _board()
+    scaler_writes = []
+    for chan in board.chan.values():
+        chan.SCALER = SimpleNamespace(set_capture_data_type=scaler_writes.append)
+
+    with pytest.raises(ValueError, match=match):
+        board.start_data_capture(source="scaler", data_type=2, **kwargs)
+
+    assert scaler_writes == []
+    assert board.GPIO.ANT_RESET == 0
+    for chan in board.chan.values():
+        assert chan.PROBER.writes == []
+
+
+def test_prober_capture_without_send_delay_is_refused_before_any_write():
+    """start_data_capture_async passes send_delay=None when no delay is given; the PROBER
+    used to fail with a TypeError inside config_capture, after the channelizer reset."""
+    board = _board()
+    with pytest.raises(ValueError, match="send_delay must be specified for PROBER"):
+        board.start_data_capture(source="funcgen", period=0.1, send_delay=None)
+
+    for chan in board.chan.values():
+        assert chan.PROBER.writes == []
+
+
+class FakeUCAP:
+    normalize_source = UCAP.normalize_source
+    get_default_channels = UCAP.get_default_channels
+
+    def __init__(self):
+        self.calls = []
+        self.USER_RESET = 1
+
+    def start_data_capture(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+def _ucap_board():
+    board = _board()
+    board.CAPTURE_TYPE = "UCAP"
+    board.chan = {ch: board.chan[0].__class__(chan_number=ch, SCALER=board.chan[0].SCALER)
+                  for ch in range(8)}
+    board.UCAP = FakeUCAP()
+    return board
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    (dict(mode=1, channels=[0, 1, 2]), "UCAP mode 1 requires 4 channels"),
+    (dict(mode=0, channels=[1, 0, 2, 3, 4, 5, 6, 7]), "UCAP mode 0 requires channels 0-7 in order"),
+])
+def test_invalid_ucap_channels_are_refused_before_any_write(kwargs, match):
+    board = _ucap_board()
+    with pytest.raises(ValueError, match=match):
+        board.start_data_capture(source="funcgen", period=0.1, **kwargs)
+
+    assert board.UCAP.calls == []
+    assert board.GPIO.ANT_RESET == 0
+
+
+def test_ucap_capture_keeps_send_delay_none():
+    """None leaves the UCAP readout delay unchanged, as before."""
+    board = _ucap_board()
+    board.start_data_capture(source="funcgen", period=0.1, mode=2, channels=[3, 5], send_delay=None)
+
+    assert board.UCAP.calls[0]["send_delay"] is None
+    assert board.UCAP.calls[0]["channels"] == [3, 5]
+    assert board.UCAP.USER_RESET == 0

@@ -3353,18 +3353,46 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         `burst_period_in_seconds`) or as a number of frames (`burst_period_in_frames`).
         """
 
+        # Input validation. Everything is checked before any register write: a request refused
+        # part-way through would leave the board with some channels already reconfigured.
         if burst_period_in_seconds is not None:
+            if period is not None:
+                raise ValueError("Specify only one of period or burst_period_in_seconds")
             period = burst_period_in_seconds
 
         if ((burst_period_in_frames is None) and (period is None)) \
            or ((burst_period_in_frames is not None) and (period is not None)):
             raise ValueError("You must specify either 'period' or 'burst_period_in_frames' ")
 
+        burst_period_frame_rounding = int(burst_period_frame_rounding)
+        offset = int(offset)
+        mode = int(mode)
+        if burst_period_frame_rounding < 1:
+            raise ValueError("burst_period_frame_rounding must be at least one")
+        if not 0 <= offset <= 8191:
+            raise ValueError("offset must be between zero and 8191")
+        # send_delay=None leaves the UCAP readout delay unchanged (start_data_capture_async
+        # passes None when no delay is given); the PROBER needs a value.
+        if send_delay is not None:
+            send_delay = int(send_delay)
+            if not 0 <= send_delay <= 0xffff:
+                raise ValueError("send_delay must be between zero and 65535")
+        if not 0 <= mode <= 3:
+            raise ValueError("mode must be between zero and three")
+
         if period is not None:
+            if float(period) < 0:
+                raise ValueError("period must be non-negative")
             burst_period_in_frames = max(float(period) / self.FRAME_PERIOD, 1)
+        elif float(burst_period_in_frames) < 0:
+            raise ValueError("burst_period_in_frames must be non-negative")
 
         # round the burst period to an integer multiple of burst_period_frame_rounding
         burst_period_in_frames = (int(burst_period_in_frames) // burst_period_frame_rounding) * burst_period_frame_rounding
+        burst_period_in_frames = max(burst_period_in_frames, burst_period_frame_rounding)
+        if burst_period_in_frames >= 2**24:
+            raise ValueError(f"burst period must be less than {2**24} frames")
+
         if channels is None:
             if self.CAPTURE_TYPE == "PROBER":
                 channels = self.default_channels
@@ -3374,16 +3402,37 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                 f"The channels are not specified for data capture. "
                 f"Defaulting to {channels}."
             )
+        channels = self._normalize_channels(channels)
+        if not channels:
+            raise ValueError("At least one capture channel must be specified")
+        if len(set(channels)) != len(channels):
+            raise ValueError("Capture channels must not contain duplicates")
+        for channel in channels:
+            if channel not in self.chan:
+                raise ValueError(f"Unknown capture channel: {channel}")
 
         if self.CAPTURE_TYPE == 'UCAP':
             source_index, _ = self.UCAP.normalize_source(source)
-        else:
+            expected_channels = self.UCAP.get_default_channels(mode)
+            if len(channels) != len(expected_channels):
+                raise ValueError(f"UCAP mode {mode} requires {len(expected_channels)} channels")
+            if mode == 0 and channels != expected_channels:
+                raise ValueError("UCAP mode 0 requires channels 0-7 in order")
+        elif self.CAPTURE_TYPE == 'PROBER':
             source_index, _ = prober.PROBER.normalize_source(source)
-        if self.CAPTURE_TYPE == 'PROBER':
-            # Validate before any register write: a request refused part-way through would
-            # leave the board with some channels already reconfigured.
             prober.PROBER.check_frames_per_burst(frames_per_burst)
- 
+            if send_delay is None:
+                raise ValueError("send_delay must be specified for PROBER capture")
+            # Same buffer limit as PROBER.config_capture(), which runs only after the writes above
+            if (int(frames_per_burst) * np.ceil(
+                    send_delay * 65536 / 125e6
+                    / (self.FRAME_PERIOD * max(burst_period_in_frames, int(frames_per_burst))))
+                    > prober.PROBER.DATA_BUFFER_CAPACITY):
+                raise ValueError(
+                    "Capture send delay and period exceed the PROBER capture-buffer capacity")
+        else:
+            raise RuntimeError(f"Data capture is not supported for {self.CAPTURE_TYPE!r}")
+
         if verbose:
             self.logger.debug(
                 f'{self!r}: Configuring channelizer {channels} to capture '
