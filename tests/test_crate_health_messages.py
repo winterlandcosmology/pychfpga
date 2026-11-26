@@ -94,3 +94,51 @@ def test_link_errors_name_the_transmitter(monkeypatch, lane, where):
     failures = _measure([_board(3, [5, 6], err_lane=lane)], monkeypatch)
     assert failures == [f"{where}: 2 CRC/frame errors on the backplane link"]
 
+
+class _DiagBackplane(_BackplaneShuffle):
+    """Returns every lane group (16 pcb + 8 qsfp lanes) unless the pcb group is asked for."""
+
+    async def get_rx_lane_monitor(self, names, lane_group=None):
+        n = 16 if lane_group == 'pcb' else 24
+        return [[0] * n for _ in names]
+
+
+class _DiagCrossbar(_Crossbar):
+    def get_reverse_lane_map(self):
+        return list(range(16))
+
+    def capture_stream_id(self):
+        return [0x30 + lane for lane in range(16)]
+
+    async def capture_frame_number(self):
+        return [0] * 16
+
+    async def get_lane_monitor(self, names):
+        return [[1] * 16 for _ in names]
+
+
+def test_crossbar2_frame_info_reads_the_backplane_lanes_only(capsys):
+    """The health test's failure diagnostic. It was never awaited on this branch; awaited, it
+    raised IndexError (the backplane monitor read returned every lane group, overrunning the
+    16-entry lane map), then AttributeError (print_table is not a provider method)."""
+    from pychfpga.common.ccoll import Ccoll
+
+    class _Crate:  # hashable, like the real crate object
+        def get_matching_tx(self, rx):
+            return ((rx[0] + rx[1] - 1) % 16 + 1, 15 - rx[1])
+
+    crate = _Crate()
+    board = SimpleNamespace(slot=4, crate=crate, serial='0516',
+                            CT=SimpleNamespace(BP_SHUFFLE=_DiagBackplane(),
+                                               CROSSBAR2=_DiagCrossbar([0, 1])))
+    array = object.__new__(BCTArrayMethods)
+    array.ib = Ccoll([board])
+    tables = []
+    # print_table is an FPGAArray method; providers reach it through fpga_array (it raised
+    # AttributeError on self).
+    array.fpga_array = SimpleNamespace(print_table=lambda info, **kwargs: tables.append(info))
+
+    asyncio.run(array.print_crossbar2_frame_info())
+
+    assert 'Post-remap, crossbar2 bin selector input lane indentification' in capsys.readouterr().out
+    assert sorted(tables[0][4]) == list(range(16))

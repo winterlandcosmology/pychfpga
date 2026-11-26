@@ -361,7 +361,7 @@ class TestCTShuffle256(TestModule):
         failures = await self._measure_crate_health(logger, boards, populated)
         if failures:
             try:
-                self.array.print_crossbar2_frame_info()
+                await self.array.print_crossbar2_frame_info()
             except Exception as exc: # diagnostics must never mask the failure
                 logger.warning(f"print_crossbar2_frame_info failed: {exc!r}")
         assert not failures, f"{len(failures)} crate health problem(s):\n" + '\n'.join(failures)

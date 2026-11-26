@@ -2283,7 +2283,7 @@ class chFPGAArrayMethods(ArrayMethods):
             row_labels = [f'Tx S{int(mb.slot):02} SN{mb.serial}' for mb in list(cr.slot.values())]
             col_labels = [f'Rx S{int(mb.slot):02}\nSN{mb.serial}' for mb in list(cr.slot.values())]
             corner_label = f'{cr.get_string_id()}\nCrate #{cr.crate_number}'
-            self.print_table(err_map, row_labels=row_labels, col_labels=col_labels, corner_label=corner_label)
+            self.fpga_array.print_table(err_map, row_labels=row_labels, col_labels=col_labels, corner_label=corner_label)
 
     def print_iceboard_qsfp(self):
         """Print QSFP serial numbers for every board as a crate/slot table.

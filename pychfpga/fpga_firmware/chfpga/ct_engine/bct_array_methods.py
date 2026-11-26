@@ -762,8 +762,10 @@ class BCTArrayMethods(ArrayMethods):
                 # RX_FIFO_OVERFLOW.
                 (input_frame_ctr, missing, align_ovf) = await cb.get_lane_monitor(
                     ['INPUT_FRAME_CTR', 'MISSING_FRAME', 'ALIGN_FIFO_OVERFLOW'])
+                # The 16 backplane lanes only, matching the 16-entry lane map. With no
+                # lane group every group is returned and the lookup below overruns.
                 (rx_err, rx_ovf, rx_maxlen) = await bp.get_rx_lane_monitor(
-                    ['ERROR_CTR', 'RX_FIFO_OVERFLOW', 'MAX_FRAME_LENGTH'])
+                    ['ERROR_CTR', 'RX_FIFO_OVERFLOW', 'MAX_FRAME_LENGTH'], 'pcb')
                 valid_source = {shuffle_to_bin_sel_lane_map[dest_lane]: bool(v)
                                 for dest_lane, v in enumerate(input_frame_ctr)}
                 missing_frame = {shuffle_to_bin_sel_lane_map[dest_lane]: v
@@ -818,7 +820,7 @@ class BCTArrayMethods(ArrayMethods):
         corner_label = 'Slot->\nS/N ->\n\\|/Lane'
         col_labels = [f'{int(slot_range[i])}\n{slot_labels[i]}' for i in range(len(slot_range))]
         row_labels = lane_range
-        self.print_table(info,
+        self.fpga_array.print_table(info,
                          row_labels=row_labels, col_labels=col_labels, corner_label=corner_label,
                          line_sep=grid, max_width=width)
 
@@ -1017,7 +1019,7 @@ class BCTArrayMethods(ArrayMethods):
             # print 'row_labels=', row_labels
             # print 'col_labels=', col_labels
             # print 'data=', info
-            self.print_table(
+            self.fpga_array.print_table(
                 data, row_labels=row_labels, col_labels=col_labels,
                 corner_label=corner_label, line_sep=grid)
 
@@ -1158,7 +1160,7 @@ class BCTArrayMethods(ArrayMethods):
                         f"{'so far' if not has_errors[i] else ''}"
                     )
                     if verbose:
-                        self.print_table(
+                        self.fpga_array.print_table(
                             err_map, row_labels=row_labels, col_labels=col_labels,
                             corner_label=corner_label)
                 if (stop_on_errors == 1 and any(has_errors)) or (stop_on_errors > 1 and all(has_errors)):
