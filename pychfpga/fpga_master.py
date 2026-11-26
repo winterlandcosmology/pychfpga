@@ -1105,10 +1105,15 @@ class FPGAMaster(object):
         conf = self.config.fpga.firmware_correlator
         capture_folder = capture_folder or conf.hdf5_capture_folder or '.'
         capture_filename = capture_filename or conf.hdf5_capture_filename
-        capture_duration = capture_duration or conf.hdf5_capture_duration
-        capture_elements_per_file = capture_elements_per_file or conf.hdf5_capture_elements_per_file
-        capture_n_inputs = capture_n_inputs or conf.hdf5_capture_n_inputs
-        autocorr_only = autocorr_only or conf.autocorr_only
+        # None means "use the config" (as documented); an explicit 0, [] or False is kept.
+        if capture_duration is None:
+            capture_duration = conf.hdf5_capture_duration
+        if capture_elements_per_file is None:
+            capture_elements_per_file = conf.hdf5_capture_elements_per_file
+        if capture_n_inputs is None:
+            capture_n_inputs = conf.hdf5_capture_n_inputs
+        if autocorr_only is None:
+            autocorr_only = conf.autocorr_only
         software_integration_period = conf.software_integration_period
 
         if not (conf.enable and capture_duration is not None):
@@ -2676,10 +2681,13 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
             self.log.debug(f'{self!r}: Starting to gather a new set of ARM metrics')
             # print('************ Getting ARM Metrics!')
             try:
-                if self.fpga_master and self.fpga_master.fpgas:
+                if self.fpga_master and self.fpga_master.state == 'on' and self.fpga_master.fpgas:
                     self.metrics.add(self.fpga_master.gain_calc_metrics.pop()) # add whatever gain calc metrics we have
                     await self.fpga_master.fpgas.get_arm_metrics_async(self.metrics)
                     self.log.debug(f'{self!r}: Successfully got ARM metrics')
+                else:
+                    self.log.debug(
+                        f'{self!r}: We are not yet ready to scrape ARM metrics. Ignoring.')
             except Exception as e:
                 self.log.warning(
                     f'{self!r}: Error getting ARM metrics. '

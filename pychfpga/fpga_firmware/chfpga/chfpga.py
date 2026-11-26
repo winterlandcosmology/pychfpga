@@ -4312,8 +4312,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
         """
         if self.CORR and self.CORR.REQUIRES_OFFSET_BINARY_ENCODING and not offset:
-            self.logger.warning(f'Offset binary encoding is set to {bool(offset)}. The correlator required it to be {self.CORR.REQUIRES_OFFSET_BINARY_ENCODING}. Correlator output will not make sense.')
-            raise RuntimeError()
+            msg = f'Offset binary encoding is set to {bool(offset)}. The correlator requires it to be {self.CORR.REQUIRES_OFFSET_BINARY_ENCODING}. Correlator output will not make sense.'
+            self.logger.warning(msg)
+            raise RuntimeError(msg)
 
         if self.CORR is not None and hasattr(self.CORR, "set_offset_binary_encoding"):
             self.CORR.set_offset_binary_encoding(offset)
