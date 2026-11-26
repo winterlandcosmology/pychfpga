@@ -5,6 +5,7 @@ capture_duration=0 (record until stopped), autocorr_only=False and the others wi
 values as well.
 """
 import asyncio
+import logging
 
 from wtl.namespace import NameSpace
 
@@ -21,7 +22,8 @@ class _FakeCorrServer:
 
 def _master():
     server = _FakeCorrServer()
-    fm = fpga_master_mod.FPGAMaster()
+    fm = object.__new__(fpga_master_mod.FPGAMaster)  # the constructor reconfigures logging
+    fm.log = logging.getLogger("test_fpga_master_corr_hdf5_args")
     fm.config = NameSpace({"fpga": {"firmware_correlator": {
         "enable": True,
         "hdf5_capture_folder": "/tmp/corr",

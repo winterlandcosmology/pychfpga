@@ -1,5 +1,6 @@
 """FPGAMaster.stop() completes from 'on' (ported from vb/hirax/ct a116191a)."""
 import asyncio
+import logging
 
 from wtl.namespace import NameSpace
 
@@ -21,7 +22,12 @@ class _FakeRawHDF5Server:
 
 def _running_master(monkeypatch, raw_acq):
     monkeypatch.setattr(fpga_master_mod, "reap_cached_sockets", lambda: None)
-    fm = fpga_master_mod.FPGAMaster()
+    # object.__new__, not FPGAMaster(): the constructor configures logging (dictConfig), which
+    # disables the loggers other tests have already created.
+    fm = object.__new__(fpga_master_mod.FPGAMaster)
+    fm.log = logging.getLogger("test_fpga_master_stop")
+    fm.config = None
+    fm.start_time = None
     fm.state = "on"
     fm.logging_handlers = {}
     fm.raw_acq = raw_acq
