@@ -1808,6 +1808,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
         await asyncio.to_thread(_mmi)
         self._current_irigb_source_sel_pol = sel
+        self._irigb_source_bits = (src & 0b011) << 30  # used by capture_frame_time_async
 
         # If an user SMA is used, configure it as an input
         if source in self.GPIO.USER_OUTPUTS:
@@ -2225,7 +2226,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         """
         return await asyncio.to_thread(self._is_irigb_before_trigger_time_sync)
 
-    async def capture_frame_time_async(self, trig=True, format='nano', timeout=5):
+    async def capture_frame_time_async(self, trig=True, format='nano', timeout=0.5):
         """ Captures the IRIG-B of the first sample of the next frame coming
         out of the ADC data acquisition module.
 
@@ -2245,18 +2246,33 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         is taken and the time the packet comes out of the data acquistion
         module (due to initial dropping of a few frames and the FIFO filling-
         delay).
+
+        NOTE4: The firmware occasionally misses the capture trigger, so on a timeout the capture
+        is re-armed once before giving up.
         """
         def _mmi(trig=trig, timeout=timeout):
             if trig:
-                w2 = self.fpga_core_reg_read(self._IRIGB_SAMPLE2_ADDR)
-                self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 & ~(1 << 28))
-                self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 | (1 << 28))
-                t0 = time.time()
-                while not self.fpga_core_reg_read(self._IRIGB_TARGET1_ADDR) & (1 << 30):
-                    if time.time() - t0 > timeout:
-                        raise RuntimeError(
-                            'Timeout while waiting for a Frame. Is data flowing '
-                            'out of the ADC data acquisition module?')
+                # Register 12: bits 31:30 IRIG-B source, 29 refclk trigger, 28 frame trigger; the
+                # rest is read-only. Write it from the source set by set_irigb_source_async instead
+                # of a read-modify-write: a bad reply read during a control-link outage would
+                # otherwise be written back and change the IRIG-B source.
+                base = getattr(self, '_irigb_source_bits', None)
+                if base is None:
+                    base = self.fpga_core_reg_read(self._IRIGB_SAMPLE2_ADDR) & 0xE0000000
+                for attempt in (1, 2):
+                    self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, base)
+                    self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, base | (1 << 28))
+                    t0 = time.time()
+                    while not self.fpga_core_reg_read(self._IRIGB_TARGET1_ADDR) & (1 << 30):
+                        if time.time() - t0 > timeout:
+                            break
+                        time.sleep(0.01)  # this runs in a worker thread: do not flood the link
+                    else:
+                        break  # capture done
+                else:
+                    raise RuntimeError(
+                        f'Timeout while waiting for a Frame ({timeout} s, re-armed once). Is data '
+                        'flowing out of the ADC data acquisition module?')
             event_number = self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR)
             event_number += self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR2) << 32
             return event_number
