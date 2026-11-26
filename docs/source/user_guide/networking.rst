@@ -27,7 +27,6 @@ The default buffers are too small and packets get dropped:
 
     sudo sysctl -w net.core.rmem_max=26214400
     sudo sysctl -w net.core.rmem_default=26214400
-    sudo sysctl -w net.ipv4.udp_mem='26214400 26214400 26214400'
     sudo sysctl -w net.ipv4.udp_rmem_min=26214400
 
 To make it permanent, put the same settings (without ``sysctl -w``) in
