@@ -1,5 +1,6 @@
 """UCORR UDP packet processor."""
 
+import logging
 import math
 import time
 import warnings
@@ -9,6 +10,8 @@ import numpy as np
 
 from .packet_processor_base import PacketProcessorBase
 from .state import State
+
+logger = logging.getLogger(__name__)
 
 class UCorrPacketProcessor(PacketProcessorBase):
     """
@@ -71,6 +74,9 @@ class UCorrPacketProcessor(PacketProcessorBase):
         self.NCLK = None
         self.CORR_ID = np.uint16(0)
         self.foreign_corr_packets = 0  # records dropped because their correlator field is not this board's
+        self.bad_length_packets = 0  # cookie datagrams dropped because they are not whole records
+        self.future_packets = 0  # records dropped because their integration is too far ahead
+        self._future_streak = 0  # consecutive too-far-ahead records with nothing inside the window
         self.bin_map = None
         self.prod_map = None
         self.conj_map = None  # products the firmware delivers conjugated (CT3 channel order), un-conjugated on receive
@@ -394,6 +400,15 @@ class UCorrPacketProcessor(PacketProcessorBase):
         n_rec = np.where((pkt_len % sz) == 0, pkt_len // sz, 0)
         np.equal(self.buf_cookie[:n], self.CORR_PACKET_COOKIE, out=mask)
         n_cookie = int(mask.sum()) if self.verbose >= 2 else 0
+        # Count the rejected ones: a cookie datagram of another length (e.g. mis-framed by the
+        # FPGA's outgoing UDP path) used to vanish silently.
+        n_bad_length = int(np.count_nonzero(mask[:, 0] & (n_rec == 0)))
+        if n_bad_length:
+            if not self.bad_length_packets:
+                warnings.warn(
+                    f"UCorrPacketProcessor: dropping datagrams that start with the correlator "
+                    f"cookie but are not a whole number of {sz}-byte records.")
+            self.bad_length_packets += n_bad_length
         mask &= np.arange(nf) < n_rec[:, None]
 
         # Decode header fields. stream_id top 5 bits = corr id, low 11 bits = bin index, flags hi nibble = bin_set.
@@ -426,6 +441,9 @@ class UCorrPacketProcessor(PacketProcessorBase):
         np.greater(ts, self._last_emitted_ts, out=tmp_mask, where=mask)
         np.bitwise_and(mask, tmp_mask, out=mask)
 
+        if self._last_emitted_ts:
+            self._reject_future_packets(m)
+
         if self.verbose >= 2:
             # Datagrams whose length is not a clean multiple of the record size are
             # rejected above; a large count here usually means sz (NCMAC) disagrees
@@ -455,9 +473,58 @@ class UCorrPacketProcessor(PacketProcessorBase):
                 )
         return np.flatnonzero(self.bix_mask[:m])
 
+    def _reject_future_packets(self, m: int) -> None:
+        """Drop records whose integration is more than ``max_timestamps`` past the last emitted one.
+
+        A stray record with a far-future timestamp holds one of the ``max_timestamps`` assembly
+        rows until real time reaches it. With enough of them every real row is emitted after its
+        first firmware integration and the rest of it is dropped (crate 012, 2026-11-24: 1/128 of
+        the data for 18 h). A real forward jump (data lost for longer than the window) is told
+        apart by its volume: once a full firmware integration (``NPROD_PER_ARRAY`` records) has
+        arrived beyond the window with nothing inside it, the window moves to it.
+        """
+        bix_mask = self.bix_mask[:m]
+        limit = self._last_emitted_ts + np.uint64(self.max_timestamps)
+        future = self.tmp_mask[:m]
+        np.greater(self.pkt_ts[:m], limit, out=future, where=bix_mask)
+        np.bitwise_and(future, bix_mask, out=future)
+        n_future = int(np.count_nonzero(future))
+        n_valid = int(np.count_nonzero(bix_mask))
+
+        if n_future and n_future == n_valid:
+            self._future_streak += n_future
+            if self._future_streak >= self.NPROD_PER_ARRAY:
+                new_start = self.pkt_ts[:m][future].min()
+                logger.warning(
+                    f"UCorrPacketProcessor: correlator data jumped from integration "
+                    f"{int(self._last_emitted_ts)} to {int(new_start)}; following it.")
+                self._last_emitted_ts = new_start - np.uint64(1)
+                self._future_streak = 0
+                return
+        elif n_future < n_valid:
+            self._future_streak = 0  # records inside the window: the stream is where we expect
+
+        if n_future:
+            if not self.future_packets:
+                warnings.warn(
+                    f"UCorrPacketProcessor: dropping correlator records more than "
+                    f"{self.max_timestamps} integrations ahead of the last emitted one.")
+            self.future_packets += n_future
+            np.logical_and(bix_mask, np.logical_not(future), out=bix_mask)
+
+        # Rows held from before the first emitted integration can be strays too: drop those
+        # beyond the window (they are the last held rows, since ts_array is sorted).
+        if self.carry_len:
+            held = self.ts_array[self.n_ts - self.carry_len:self.n_ts]
+            k = int(np.count_nonzero(held > limit))
+            if k:
+                self.future_packets += int(self.raw_data_count[self.n_ts - k:self.n_ts].sum())
+                self.n_ts -= k
+                self.carry_len -= k
+
     def on_ts_overflow(self, dropped: int) -> None:
-        """Warn when integration keys are dropped because the buffer is full."""
-        warnings.warn(f"UCorrPacketProcessor: {dropped} feel out of the buffer.")
+        """Log when integration keys are dropped because the buffer is full."""
+        logger.warning(f"UCorrPacketProcessor: {dropped} integration(s) fell out of the buffer.")
 
     def init_dest_rows(self, n_ts, cix, carry_tix):
         """Relocate carryover rows to their new rows and zero the rest.
@@ -719,5 +786,6 @@ class UCorrPacketProcessor(PacketProcessorBase):
         self.n_ts = 0
         self.carry_len = 0
         self._last_emitted_ts = np.uint64(0)
+        self._future_streak = 0
         self._set_out_rows(0, 0)
         self.overrun = 0
