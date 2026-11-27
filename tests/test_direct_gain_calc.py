@@ -5,12 +5,7 @@ import asyncio
 import numpy as np
 import pytest
 
-from pychfpga.calculate_gains import (
-    DirectGainCalc,
-    GainCalc,
-    _ensure_scaler_float_encodable,
-    _sanitize_float_gains,
-)
+from pychfpga.calculate_gains import DirectGainCalc, GainCalc
 from pychfpga.common.raw_data_packet_processor import RawDataPacketProcessor
 from pychfpga.common.state import State
 from pychfpga.raw_acq.fft_data_processor import FFTDataProcessor
@@ -35,7 +30,7 @@ def test_direct_gain_formula(two_channel_calc):
     gc = two_channel_calc
     target_full = gc.target_full
     rms = np.full((1, NBINS), 1000.0, dtype=np.float32)
-    rms[0, 0] = 1e6  # DC bin — masked in gain table
+    rms[0, 0] = 1e6  # the DC bin gets its exact gain too
 
     gains = gc.update_gains(np.array([256]), rms)
     assert gc.is_done() is False
@@ -44,8 +39,7 @@ def test_direct_gain_formula(two_channel_calc):
     gain_vec, glog = gains[(0, 1, 0)]
     assert glog == -1
     assert gain_vec.shape == (NBINS,)
-    assert np.isnan(gain_vec[0])
-    np.testing.assert_allclose(gain_vec[1], target_full / 1000.0, rtol=1e-5)
+    np.testing.assert_allclose(gain_vec, target_full / rms[0], rtol=1e-6)
 
 
 def test_direct_gain_completes_all_channels(two_channel_calc):
@@ -80,11 +74,79 @@ def test_direct_gain_get_filtered_gains(two_channel_calc):
     gc.update_gains(np.array([256]), rms)
 
     filtered, mask = gc.get_filtered_gains()
-    assert (0, 1, 0) in filtered
+    assert list(filtered) == [(0, 1, 0)]   # only the completed channel
     gain_vec, glog = filtered[(0, 1, 0)]
     assert glog == -1
-    assert gain_vec.shape == (NBINS,)
-    assert mask.shape == (1, NBINS)
+    np.testing.assert_array_equal(gain_vec, gc.get_gains()[(0, 1, 0)][0])  # exact, not filtered
+    assert mask.shape == (1, NBINS) and not mask.any()
+
+
+# Exact-gain math, ported from vb/hirax/ct bff0a4ae/f5b95d58 (target/target_shift -> this
+# branch's target_rms/post_gain_bits).
+
+def test_direct_gain_formula_uses_rms_and_post_gain_bits():
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[10], target_rms=2.0,
+                        post_gain_bits=36, n_bins=4)
+    rms = np.array([[100.0, 200.0, 400.0, 800.0]])
+    gains = gc.update_gains(np.array([10]), rms)
+
+    gain_vec, glog = gains[(0, 1, 0)]
+    assert glog == -1
+    np.testing.assert_allclose(gain_vec, 2.0 * 2**36 / rms[0])
+    filtered, mask = gc.get_filtered_gains()
+    np.testing.assert_allclose(filtered[(0, 1, 0)][0], gain_vec)
+    assert not mask.any()
+
+
+def test_sub_count_rms_uses_the_one_count_floor_and_is_flagged():
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0), (0, 1, 1)], stream_ids=[10, 11],
+                        target_rms=1.0, post_gain_bits=36, n_bins=4)
+    rms = np.array([[0.0, 0.1, 0.999, 1.0],
+                    [0.0, 0.1, 0.999, 2.0]])
+    gc.update_gains(np.array([10, 11]), rms)
+
+    np.testing.assert_allclose(gc.gains, 2.0**36 / np.maximum(rms, 1.0))
+    _, mask = gc.get_filtered_gains()
+    np.testing.assert_array_equal(mask, rms < 1.0)
+
+
+def test_dead_input_gets_the_floor_gain_on_every_bin():
+    """vb/hirax/ct behaviour (supersedes this branch's b453aadd rejection): an all-zero
+    spectrum gets the one-count floor gain everywhere, with a warning naming the stream."""
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0), (0, 1, 1)], stream_ids=[10, 11],
+                        target_rms=2.0, post_gain_bits=36, n_bins=NBINS)
+    rms = np.vstack([np.zeros(NBINS), np.full(NBINS, 40.0)])
+    gc.update_gains(np.array([10, 11]), rms)
+
+    gains, mask = gc.get_filtered_gains()
+    np.testing.assert_array_equal(gains[(0, 1, 0)][0], np.full(NBINS, 2.0 * 2**36))
+    np.testing.assert_allclose(gains[(0, 1, 1)][0], 2.0 * 2**36 / 40.0)
+    assert mask[0].all() and not mask[1].any()
+
+
+def test_direct_gain_mask_rows_follow_completed_channel_order():
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0), (0, 1, 1)], stream_ids=[10, 11],
+                        target_rms=1.0, post_gain_bits=36, n_bins=4)
+    gc.update_gains(np.array([11]), np.array([[0.0, 1.0, 0.5, 2.0]]))
+
+    gains, mask = gc.get_filtered_gains()
+
+    assert list(gains) == [(0, 1, 1)]
+    np.testing.assert_array_equal(mask, [[True, False, True, False]])
+
+
+@pytest.mark.parametrize('invalid_rms', [-1.0, np.nan, np.inf, -np.inf])
+def test_direct_gain_rejects_negative_or_nonfinite_rms_without_mutation(invalid_rms):
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[10])
+    rms = np.array([[1.0, 0.0, invalid_rms, 4.0]])
+
+    with pytest.raises(ValueError, match='negative or non-finite'):
+        gc.update_gains(np.array([10]), rms)
+
+    assert gc.gains is None
+    assert gc.n_bins is None
+    assert not hasattr(gc, 'resolution_limited')
+    assert not gc.done.any()
 
 
 class _MockRawProcessor:
@@ -176,31 +238,6 @@ def test_start_fft_rms_rejects_non_complex_decoder():
     proc = _fft_processor(mock_raw)
     with pytest.raises(RuntimeError, match='complex capture_format'):
         asyncio.run(proc.start_fft_rms_async([10], target_gain_bank=0, number_of_frames=2))
-
-
-def test_direct_gain_interpolates_zero_rms_bins():
-    """Bins with no measured RMS are marked bad like DC (572d8712) and filled by the filter."""
-    n_bins = 1024
-    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[0], n_bins=n_bins, post_gain_bits=28)
-    rms = np.full((1, n_bins), 40.0) * (1 + 0.05 * np.random.default_rng(0).standard_normal(n_bins))
-    empty = [100, 101, 400, 700]
-    rms[0, empty] = 0.0
-    gc.update_gains(np.array([0]), rms)
-
-    gain_vec, glog = gc.get_gains()[(0, 1, 0)]
-    assert glog == -1
-    assert np.flatnonzero(np.isnan(gain_vec)).tolist() == [0] + empty  # DC and the empty bins
-    filtered, mask = gc.get_filtered_gains()
-    filt_vec, _ = filtered[(0, 1, 0)]
-    assert mask[0, [0] + empty].all()
-    assert np.all(np.isfinite(filt_vec)) and np.all(filt_vec > 0)
-    np.testing.assert_allclose(filt_vec[empty], gc.target_full / 40.0, rtol=0.05)
-    _ensure_scaler_float_encodable(filt_vec)  # must not raise
-
-
-def test_sanitize_float_gains_handles_all_zero():
-  row = _sanitize_float_gains(np.zeros(8))
-  assert np.all(row == 1.0)
 
 
 def test_direct_gain_accepts_full_resolution_rms():
@@ -384,13 +421,9 @@ def test_end_to_end_direct_gain_from_fft_rms(two_channel_calc, fft_processor):
     assert sid[0] == 10
     np.testing.assert_allclose(rms[0, 1], re_val, rtol=1e-5)
 
-    # Wire stream 10 to first channel in gain calc for this smoke test
-    gc.stream_id_map = {10: 0}
-    gc.stream_ids = [10]
-    gc.channel_ids = [(0, 1, 0)]
-    gc.nchan = 1
-    gc.gains = np.zeros((1, NBINS), dtype=np.float64)
-    gc.done = np.zeros(1, dtype=bool)
+    # Wire stream 10 to the first channel of the fixture's calculator
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[10],
+                        target_rms=gc.target_rms, post_gain_bits=gc.post_gain_bits)
 
     gc.update_gains(np.array([10]), rms)
     assert gc.is_done()
@@ -399,57 +432,24 @@ def test_end_to_end_direct_gain_from_fft_rms(two_channel_calc, fft_processor):
     assert gain_vec[1] == pytest.approx(gc.target_full / re_val, rel=1e-5)
 
 
-def _filtered_gain(rms, post_gain_bits=28):
-    """Filtered DirectGainCalc gains (as fpga_master applies them) for one channel's RMS."""
-    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[0], n_bins=rms.size,
-                        post_gain_bits=post_gain_bits)
-    gc.update_gains(np.array([0]), rms[np.newaxis, :])
-    filtered, _ = gc.get_filtered_gains()
-    return gc, filtered[(0, 1, 0)][0]
-
-
-def _output_rms_over_target(gc, gains, signal_rms):
-    """Scaler output RMS (in output counts) of a signal with per-bin signal_rms, over the target."""
-    out = gains * signal_rms / 2.0**gc.post_gain_bits
-    return np.sqrt(np.mean(out[1:]**2)) / gc.target_rms
-
-
-def _averaged_noise_rms(rng, n_bins=1024, sigma=30.0, n_frames=100):
-    x = sigma * (rng.standard_normal((n_frames, n_bins)) + 1j * rng.standard_normal((n_frames, n_bins)))
-    return np.sqrt(np.mean(np.abs(x / np.sqrt(2))**2, axis=0))
-
-
-def test_filtered_gains_are_unbiased_on_averaged_noise():
-    rms = _averaged_noise_rms(np.random.default_rng(1))
-    gc, gains = _filtered_gain(rms)
-    assert _output_rms_over_target(gc, gains, rms) == pytest.approx(1.0, abs=0.02)
-
-
-def test_near_empty_bins_do_not_raise_the_whole_channel_gain():
-    """A bin with a tiny RMS gets a gain far above the fit; it must be masked, not smoothed in.
-
-    With only low gains masked, two such bins in 1024 raised the mid-band gains ~38x.
-    """
-    rms = _averaged_noise_rms(np.random.default_rng(2))
-    _, clean = _filtered_gain(rms)
-    rms[[200, 600]] = 0.05
-    _, gains = _filtered_gain(rms)
-    ratio = (gains / clean)[80:-80]  # against the same spectrum without the near-empty bins
-    assert ratio.min() > 0.95 and ratio.max() < 1.05
-
-
 @pytest.mark.parametrize('seed', [3, 4, 5])
-def test_single_frame_spectrum_gives_the_target_output_rms(seed):
+def test_exact_gains_bring_every_bin_to_the_target_output_rms(seed):
     """One fixed frame (funcgen arb replay): every bin's |X| is a single Rayleigh draw.
 
-    The small draws give gains far above the fit; with only low gains masked the output RMS
-    was ~5.6x the target (5.16x measured on SN0516 with --funcgen-arb noise).
+    Exact gains map each bin with at least one count of RMS to exactly the target scaler
+    output RMS. With this branch's former filter, the small draws pulled the fit up and the
+    output RMS was ~5x the target (5.16x measured on SN0516 with --funcgen-arb noise).
     """
     rng = np.random.default_rng(seed)
-    n_bins = 1024
-    rms = np.abs(30.0 * (rng.standard_normal(n_bins) + 1j * rng.standard_normal(n_bins)) / np.sqrt(2))
-    gc, gains = _filtered_gain(rms)
-    assert _output_rms_over_target(gc, gains, rms) == pytest.approx(1.0, abs=0.15)
+    n_bins, post_gain_bits = 1024, 36
+    rms = np.abs(3000.0 * (rng.standard_normal(n_bins) + 1j * rng.standard_normal(n_bins)) / np.sqrt(2))
+    gc = DirectGainCalc(channel_ids=[(0, 1, 0)], stream_ids=[0], n_bins=n_bins,
+                        post_gain_bits=post_gain_bits)
+    gc.update_gains(np.array([0]), rms[np.newaxis, :])
+    gains, mask = gc.get_filtered_gains()
+
+    out = gains[(0, 1, 0)][0] * rms / 2.0**post_gain_bits
+    np.testing.assert_allclose(out[~mask[0]], gc.target_rms, rtol=1e-12)
 
 
 def test_fft_rms_keeps_full_precision_for_large_values(fft_processor):

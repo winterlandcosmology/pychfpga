@@ -228,7 +228,13 @@ def: &default  # defaults, referenced below
         raw_data_capture:
             capture_source: 'adc' # initial source. Can be changed dynamically during operations
             baseline_capture_rate: 1  # In frames/s. 0 = disable data capture. (will prevent raw_acq from getting any data)
-            tmux_factor: 4 # factor to apply to the slot number set the send delay
+            # frames_per_burst 4: ICE direct gains capture the full-resolution FFT (fft_full),
+            # which needs 4 consecutive frames per burst; this static profile is set before the
+            # final sync, so the gain step cannot change it.
+            frames_per_burst: 4
+            # Must stay 0 with 4-frame bursts: the send delay is tmux_factor * zero-based slot,
+            # and any nonzero delay exceeds the 3-frame prober buffer (start_data_capture fails).
+            tmux_factor: 0 # factor to apply to the slot number set the send delay
 
         reset_stats: True
 
@@ -369,7 +375,13 @@ EXAMPLE:
         raw_data_capture:
             capture_source: 'adc'
             baseline_capture_rate: 10  # Frame per second. 0 = disable.
-            tmux_factor: 3
+            # frames_per_burst 4: ICE direct gains capture the full-resolution FFT (fft_full),
+            # which needs 4 consecutive frames per burst; this static profile is set before the
+            # final sync, so the gain step cannot change it.
+            frames_per_burst: 4
+            # Must stay 0 with 4-frame bursts: the send delay is tmux_factor * zero-based slot,
+            # and any nonzero delay exceeds the 3-frame prober buffer (start_data_capture fails).
+            tmux_factor: 0
 
         initial_gains:  # overwritten by load initial gains and compute gains if enabled
             - [['*'], [0.0, 20]]

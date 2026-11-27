@@ -512,6 +512,44 @@ class FPGAMaster(object):
             # Use default params
             await ca.sync_async()
 
+    @staticmethod
+    def _gain_capture_data_type(fpga, scaler_cap_data_type=None):
+        """Return the scaler capture mode for a direct gain calibration on ``fpga``.
+
+        An explicit ``scaler_cap_data_type`` is returned unchanged. By default ICE (PROBER)
+        captures the full-resolution FFT (``fft_full``, all 24 bits): the exact gains divide by
+        the per-bin RMS, and ``fft_2x`` (top 16 bits) puts quiet bins below one count. CRS (UCAP)
+        uses ``fft_2x``, which already carries 32 bits.
+        """
+        if scaler_cap_data_type is not None:
+            return scaler_cap_data_type
+        if fpga.CAPTURE_TYPE == 'PROBER':
+            return 'fft_full'
+        elif fpga.CAPTURE_TYPE == 'UCAP':
+            return 'fft_2x'
+        else:
+            raise RuntimeError(f'Direct gain calibration is not supported on capture engine {fpga.CAPTURE_TYPE!r}')
+
+    def _check_gain_capture_burst(self, scaler_cap_data_type, frames_per_burst):
+        """Raise if the static capture profile has fewer frames per burst than the gain capture needs.
+
+        A multi-frame scaler capture mode needs that many consecutive frames per burst (as
+        ``SCALER.update_config`` derives the interleave factor: fft_2x 2, fft_full
+        2 * FFT_BINS_PER_WORD), or raw_acq assembles spectra from unrelated frames. Only the
+        PROBER capture is sent in frame bursts.
+        """
+        for ib in self.fpgas.ib:
+            fpga = ib.fpga
+            if fpga.CAPTURE_TYPE != 'PROBER':
+                continue
+            cap_type = self._gain_capture_data_type(fpga, scaler_cap_data_type)
+            needed = {'fft_2x': 2, 'fft_full': 2 * int(fpga.FFT_BINS_PER_WORD)}.get(cap_type, 1)
+            if frames_per_burst < needed:
+                raise ValueError(
+                    f'{self!r}: gain capture mode {cap_type!r} needs {needed} frames per burst but the '
+                    f'capture profile sends {frames_per_burst}. Set '
+                    f'fpga.raw_data_capture.frames_per_burst to {needed} (or more) in the config.')
+
     async def _configure_gain_scaler_capture(self, targets, scaler_cap_data_type, capture_rate):
         """Configure scaler bypass FFT capture and refresh raw_acq decoder state."""
         ib_chans = self.fpgas.get_iceboards(targets, lane_type='chan').items()
@@ -553,7 +591,7 @@ class FPGAMaster(object):
                             number_of_gain_update_iterations=20,
                             weight=0.2,
                             initial_gains=[('*', [1.0, 22])],
-                            scaler_cap_data_type='fft_2x',
+                            scaler_cap_data_type=None,
                             post_gain_bits=None,
                             target_rms=None):
         """Compute digital gains using the direct or legacy iterative method."""
@@ -585,10 +623,14 @@ class FPGAMaster(object):
                                    save_gains=False,
                                    noise_injection=None,
                                    number_of_fft_averages=100,
-                                   scaler_cap_data_type='fft_2x',
+                                   scaler_cap_data_type=None,
                                    post_gain_bits=None,
                                    target_rms=None):
-        """Compute float digital gains in one shot from full-resolution FFT RMS."""
+        """Compute exact float digital gains in one shot from full-resolution FFT RMS.
+
+        ``scaler_cap_data_type=None`` selects the platform's gain capture mode (ICE fft_full,
+        CRS fft_2x; see ``_gain_capture_data_type``).
+        """
         ib_chans = self.fpgas.get_iceboards(targets, lane_type='chan').items()
         if not ib_chans:
             self.log.error(
@@ -596,6 +638,8 @@ class FPGAMaster(object):
                 f'targets {targets}. Available boards are '
                 f'{[ib.get_id() for ib in self.fpgas.ib]}')
             raise RuntimeError('No target board was found for the specified patterns')
+        scaler_cap_data_type = self._gain_capture_data_type(
+            next(iter(ib_chans))[0].fpga, scaler_cap_data_type)
 
         channels = ', '.join(str(ib.get_id()) + str(ch) for ib, ch in ib_chans)
         self.log.info(
@@ -687,13 +731,6 @@ class FPGAMaster(object):
                             value=gc.percent_done())
 
                 filtered_gains, mask = gc.get_filtered_gains()
-                if channel_ids:
-                    cid = channel_ids[0]
-                    ib = self.fpgas.get_iceboard_from_id((cid[0], cid[1]))
-                    filtered_gains = {
-                        chan_id: (gain_vec, glog)
-                        for chan_id, (gain_vec, glog) in filtered_gains.items()
-                    }
                 await self.fpgas.set_gains_async(gains=filtered_gains, bank=0, when='now')
                 self.log.info(
                     f'{self!r}: *** Gain calculator : Finished computing direct '
@@ -1361,6 +1398,15 @@ class FPGAMaster(object):
                 f"fpga_array is initialized with init={init_level}. "
                 "Aborting the rest of the FPGA array initialization.")
             return
+
+        # Validation: a direct gain calibration in a multi-frame capture mode needs that many
+        # frames per burst in the static capture profile, which is set before the final sync.
+        # Check it now rather than after the whole bring-up.
+        gain_conf = conf.fpga.compute_gains
+        if gain_conf.get('enable', False) and gain_conf.get('method', 'direct') == 'direct':
+            self._check_gain_capture_burst(
+                gain_conf.get('scaler_cap_data_type', None),
+                int(conf.fpga.raw_data_capture.get('frames_per_burst', 1)))
 
 
         # Set ADC delays from delay files. Recompute and save new delays if the files do not exist or if

@@ -73,3 +73,36 @@ def test_gain_capture_refuses_a_burst_shorter_than_the_capture_mode_needs():
     with pytest.raises(ValueError, match='frames_per_burst to 2'):
         asyncio.run(fm.compute_direct_gains(targets=None, scaler_cap_data_type='fft_2x'))
     assert restored == [dict(targets=None, source=None)]  # the gain capture is undone
+
+
+def _fpga(capture_type, bins_per_word=2):
+    return SimpleNamespace(CAPTURE_TYPE=capture_type, FFT_BINS_PER_WORD=bins_per_word)
+
+
+def test_gain_capture_mode_defaults_per_platform():
+    """ICE captures the full-resolution FFT for exact gains (vb/hirax/ct), CRS fft_2x."""
+    assert FPGAMaster._gain_capture_data_type(_fpga('PROBER')) == 'fft_full'
+    assert FPGAMaster._gain_capture_data_type(_fpga('UCAP')) == 'fft_2x'
+    assert FPGAMaster._gain_capture_data_type(_fpga('PROBER'), 'fft_2x') == 'fft_2x'  # explicit wins
+    with pytest.raises(RuntimeError, match="capture engine 'XYZ'"):
+        FPGAMaster._gain_capture_data_type(_fpga('XYZ'))
+
+
+@pytest.mark.parametrize('frames_per_burst, ok', [(2, False), (3, False), (4, True)])
+def test_startup_check_rejects_a_burst_too_short_for_fft_full(frames_per_burst, ok):
+    """Runs at startup before the bring-up, so a config error does not surface after the sync."""
+    fm = FPGAMaster.__new__(FPGAMaster)
+    fm.fpgas = SimpleNamespace(ib=[SimpleNamespace(fpga=_fpga('PROBER'))])
+    if ok:
+        fm._check_gain_capture_burst(None, frames_per_burst)
+    else:
+        with pytest.raises(ValueError, match="'fft_full' needs 4 frames per burst.*frames_per_burst to 4"):
+            fm._check_gain_capture_burst(None, frames_per_burst)
+
+
+def test_startup_check_ignores_ucap_and_honours_an_explicit_mode():
+    fm = FPGAMaster.__new__(FPGAMaster)
+    fm.fpgas = SimpleNamespace(ib=[SimpleNamespace(fpga=_fpga('UCAP'))])
+    fm._check_gain_capture_burst(None, 1)            # CRS sends no frame bursts
+    fm.fpgas = SimpleNamespace(ib=[SimpleNamespace(fpga=_fpga('PROBER'))])
+    fm._check_gain_capture_burst('fft_2x', 2)        # an explicit fft_2x needs only 2

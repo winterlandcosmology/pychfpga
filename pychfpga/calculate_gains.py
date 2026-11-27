@@ -441,9 +441,8 @@ class GainCalc(object):
         # We eliminate all high frequency beyond num_components
         f_signal[..., num_components: -num_components] = 0
         filtered = np.fft.ifft(f_signal, axis=-1)[..., signal_length // 2: -signal_length // 2 + 1]
-        # int64, not int32: DirectGainCalc float gains exceed 2**31 (up to the scaler's
-        # float maximum ~4.5e15), and an int32 cast wrapped them negative, which made
-        # _sanitize_float_gains replace the whole channel with the minimum gain.
+        # int64, not int32: float gains can exceed 2**31 (up to the scaler's float maximum
+        # ~4.5e15), and an int32 cast wrapped them negative.
         filtered = (filtered.real).astype(np.int64).astype(np.complex64)
         return filtered
 
@@ -552,46 +551,6 @@ class GainCalc(object):
 
 
 # SCALER float-gain encoding limits (f_engine/scaler.py set_gain_table).
-_SCALER_FLOAT_MANTISSA_MAX = 2**11
-_SCALER_FLOAT_GAIN_MIN = 1.0
-_SCALER_FLOAT_GAIN_MAX = 2.0 ** 52
-
-
-def _ensure_scaler_float_encodable(row):
-    """Clip a 1-D gain vector so SCALER float encoding succeeds."""
-    row = np.asarray(row, dtype=np.float64)
-    for _ in range(8):
-        glog = (np.floor(np.log2(row)) - 10).astype(np.int32).clip(0, 63)
-        glog_common = int(np.min(glog).clip(0, 31))
-        glog_adj = glog - glog_common
-        denom = 2.0 ** (glog_adj + glog_common)
-        mantissa = row / denom
-        bad = mantissa >= _SCALER_FLOAT_MANTISSA_MAX
-        if not np.any(bad):
-            return row
-        row = row.copy()
-        row[bad] = (_SCALER_FLOAT_MANTISSA_MAX - 1) * denom[bad]
-    return np.clip(row, _SCALER_FLOAT_GAIN_MIN, _SCALER_FLOAT_GAIN_MAX)
-
-
-def _sanitize_float_gains(g):
-    """Make gains positive, finite, and encodable by SCALER float mode."""
-    g = np.asarray(g, dtype=np.float64)
-    single_row = g.ndim == 1
-    rows = g[np.newaxis, :] if single_row else g.reshape(g.shape[0], -1)
-    out = rows.copy()
-    for row in out:
-        bad = ~np.isfinite(row) | (row <= 0)
-        if np.all(bad):
-            row[:] = _SCALER_FLOAT_GAIN_MIN
-            continue
-        fill = float(np.median(row[~bad]))
-        row[bad] = np.clip(fill, _SCALER_FLOAT_GAIN_MIN, _SCALER_FLOAT_GAIN_MAX)
-        row[:] = np.clip(row, _SCALER_FLOAT_GAIN_MIN, _SCALER_FLOAT_GAIN_MAX)
-        row[:] = _ensure_scaler_float_encodable(row)
-    return out[0] if single_row else out.reshape(g.shape)
-
-
 def post_gain_bits_for_capture(data_width, output_bits=4, gain_bits=16):
     """Return the ``post_gain_bits`` that maps a captured FFT RMS to the scaler output.
 
@@ -606,13 +565,12 @@ def post_gain_bits_for_capture(data_width, output_bits=4, gain_bits=16):
 class DirectGainCalc(GainCalc):
     """One-shot digital gain calculator using full-resolution FFT RMS and float gains.
 
-    Computes linear floating-point gains directly from averaged RMS spectra
-    (``gain = target_full / rms``). Gains are returned in the format expected
-    by ``set_gains_async`` as ``(float_vector, -1)`` where ``-1`` selects
-    floating-point gain mode on the SCALER (no separate post-scaler tracking).
+    Computes exact linear floating-point gains from averaged RMS spectra, one per bin
+    (``gain = target_full / max(rms, 1)``), with no smoothing or RFI filtering. Gains are
+    returned in the format expected by ``set_gains_async`` as ``(float_vector, -1)``, where
+    ``-1`` selects floating-point gain mode: ``SCALER.set_gain_table`` performs the
+    mantissa/exponent packing (and raises if a gain cannot be encoded).
     """
-
-    MIN_USABLE_BINS = 16  # iterative_poly_filter fits up to degree 15
 
     def __init__(
             self,
@@ -644,6 +602,7 @@ class DirectGainCalc(GainCalc):
                 'after channels are already complete')
         self.n_bins = n_bins
         self.gains = np.zeros((self.nchan, self.n_bins), dtype=np.float64)
+        self.resolution_limited = np.zeros((self.nchan, self.n_bins), dtype=bool)
 
     def _ensure_n_bins(self, rms):
         n_bins = int(np.asarray(rms).shape[-1])
@@ -673,86 +632,69 @@ class DirectGainCalc(GainCalc):
             for i in ix
         }
 
-    def mask_rfi(self, signal, filtered_signal, threshold):
-        """Mask gains that deviate from the fit by more than ``threshold`` in either direction.
-
-        ``GainCalc.mask_rfi`` masks only gains below the fit: RFI raises a bin's RMS and so
-        lowers its gain. A direct gain is target/RMS, so a bin with a tiny RMS (a quantised
-        low level, a filtered band edge, or a near-zero draw in a single frame) gets a gain far
-        above the fit. Left unmasked, the Fourier low-pass spreads it across the band: two such
-        bins in 1024 raised the whole channel's gains ~38x, and a single repeated frame
-        (funcgen arb replay) gave an output RMS ~5x the target.
-        """
-        super().mask_rfi(signal, filtered_signal, threshold)
-        signal.mask |= abs(signal) > abs(filtered_signal * threshold)
-
     def get_filtered_gains(self, ix=None):
-        """Return RFI-filtered float gains and a per-bin mask."""
+        """Return the exact float gains and the resolution-limited-bin mask.
+
+        The name is kept for the fpga_master call site, but the direct result is no longer
+        filtered or smoothed. Masked gains are still returned and applied: the mask marks the
+        bins whose RMS was below one full-resolution FFT count and so used the one-count floor.
+        """
         if ix is None:
             ix = np.arange(self.nchan)
-
         ix_done = ix[self.done[ix]]
-        signal = self.gains[ix_done].astype(np.float64)
-
-        # Validate every channel before filtering: the RFI fit reaches polynomial degree 15, so
-        # it needs at least 16 usable bins. With none (a dead input) np.ma.polyfit raised a
-        # TypeError for all channels at once; with a few the fit was garbage and the channel
-        # silently got gain 1.0.
-        n_usable = np.isfinite(signal).sum(axis=-1)
-        unusable = [tuple(self.channel_ids[j]) for j, n in zip(ix_done, n_usable)
-                    if n < self.MIN_USABLE_BINS]
-        if unusable:
-            raise ValueError(
-                f'{self!r}: no usable RMS on channel(s) {unusable}: fewer than '
-                f'{self.MIN_USABLE_BINS} of {signal.shape[-1]} bins have a measurable RMS. '
-                f'Check that these inputs carry a signal (ADC, cabling, funcgen); no gains '
-                f'were computed.')
-
-        filtered_masked = self.iterative_poly_filter(signal)
-        in_arr = signal.copy()
-        in_arr[filtered_masked.mask] = filtered_masked[filtered_masked.mask]
-        filtered = self.fourier_filter(in_arr, num_components=50)
-        filtered = _sanitize_float_gains(filtered)
-        gains = {
-            tuple(self.channel_ids[j]): (filtered[i].astype(np.float64), -1)
-            for i, j in enumerate(ix_done)
-        }
-        return gains, filtered_masked.mask
+        mask = self.resolution_limited[ix_done].copy()
+        return self.get_gains(ix_done), mask
 
     def update_gains(self, stream_ids, rms):
-        """Compute final float gains from one RMS measurement per channel."""
+        """Compute the final float gains from one per-bin RMS spectrum per channel.
+
+        The full-resolution capture is taken before the SCALER gain, so an RMS below one FFT
+        count is below the capture resolution and cannot be recovered by a larger gain. Such
+        bins divide by one count instead, so that the first observable FFT count maps to the
+        target without producing an unbounded gain. A dead input therefore gets the floor gain
+        on every bin, with a warning.
+        """
         try:
             t1 = time.time()
+            stream_ids = np.asarray(stream_ids)
             ix = np.array([i for i, sid in enumerate(stream_ids) if sid in self.stream_id_map], dtype=np.int16)
             bix = np.array([self.stream_id_map[sid] for sid in stream_ids[ix]], dtype=np.int16)
-            ix_done = ~self.done[bix]
-            ix = ix[ix_done]
-            bix = bix[ix_done]
+            ix_not_done = ~self.done[bix]
+            ix = ix[ix_not_done]
+            bix = bix[ix_not_done]
             if bix.size == 0:
                 return {}
 
+            # Validation: reject the whole update before any state changes
+            rms = np.asarray(rms, dtype=np.float64)
+            if rms.ndim == 1:
+                rms = rms[np.newaxis, :]
+            rms_selected = rms[ix]
+            bad = ~np.isfinite(rms_selected) | (rms_selected < 0)
+            if np.any(bad):
+                bad_rows, bad_bins = np.where(bad)
+                examples = [(int(stream_ids[ix[row]]), int(bin_))
+                            for row, bin_ in zip(bad_rows[:8], bad_bins[:8])]
+                raise ValueError(
+                    'RMS spectra contain negative or non-finite values; example '
+                    f'(stream_id, bin) entries: {examples}')
             self._ensure_n_bins(rms)
+
+            resolution_limited = rms_selected < 1.0
+            calculated_gains = self.target_full / np.maximum(rms_selected, 1.0)
+
             self.log.info(
                 f'{self!r}: Received RMS data from {rms.shape[0]} channels. '
                 f'Processing {bix.size} of those.')
-            rms_raw = np.asarray(rms[ix], dtype=np.float64)
-            min_rms = self.target_full / _SCALER_FLOAT_GAIN_MAX
-            n_capped = int(np.sum(rms_raw < min_rms))
-            rms_in = np.maximum(rms_raw, min_rms)
-            g = np.array(self.target_full / rms_in, dtype=np.float64)
-            # A bin with no measurable RMS has no gain information: mark it bad like the DC
-            # bin, so the filters interpolate it, instead of handing them the maximum gain
-            # (~1e9 times the real level), which made the polynomial fit diverge.
-            bad_values = (g > _SCALER_FLOAT_GAIN_MAX) | ~np.isfinite(g) | (rms_raw < min_rms)
-            bad_values[:, 0] = True  # DC bin
-            g[bad_values] = np.nan
-            finite = np.isfinite(g)
-            g[finite] = np.clip(g[finite], _SCALER_FLOAT_GAIN_MIN, _SCALER_FLOAT_GAIN_MAX)
-            if n_capped:
-                self.log.warning(
-                    f'{self!r}: floored RMS on {n_capped} bin(s) to avoid '
-                    f'unbounded gains (min_rms={min_rms:.3g})')
-            self.gains[bix] = g
+            for row, bins in enumerate(resolution_limited):
+                limited_bins = np.flatnonzero(bins)
+                if limited_bins.size:
+                    self.log.warning(
+                        f'{self!r}: Stream ID {int(stream_ids[ix[row]])} has '
+                        f'{limited_bins.size} RMS bins below one FFT count; using the '
+                        f'one-count gain floor. Example bins: {limited_bins[:8].tolist()}')
+            self.gains[bix] = calculated_gains
+            self.resolution_limited[bix] = resolution_limited
             self.done[bix] = True
             t2 = time.time()
             self.log.info(
