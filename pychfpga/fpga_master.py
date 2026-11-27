@@ -617,6 +617,8 @@ class FPGAMaster(object):
             post_gain_bits=post_gain_bits,
             target_rms=target_rms)
 
+    GAIN_ADC_FLAG_ATTEMPTS = 10  # gain captures tried before giving up on raised ADC flags
+
     async def compute_direct_gains(self,
                                    targets=None,
                                    capture_rate=23,
@@ -658,7 +660,7 @@ class FPGAMaster(object):
                 scaler_cap_data_type=scaler_cap_data_type,
                 capture_rate=capture_rate)
 
-            server_channel_ids, server_stream_ids, _, _, sid_index_map = (
+            server_channel_ids, server_stream_ids, _, _, _ = (
                 self._collect_gain_calc_server_maps(ib_chans))
 
             first_ib, _ = next(iter(ib_chans))
@@ -690,6 +692,11 @@ class FPGAMaster(object):
                 2.56e-6 * 2**(capture_rate + 1) * number_of_fft_averages / 2, 1.0)
 
             async def direct_gains(server, channel_ids, stream_ids):
+                """Compute (without writing) the gains of one raw_acq server's channels."""
+                if not channel_ids:
+                    return {}
+                # Index into this server's channel_ids (the array-wide map indexes all servers)
+                local_sid_index_map = {sid: i for i, sid in enumerate(stream_ids)}
                 self.log.info(
                     f'{self!r}: *** Gain calculator : Starting direct gain '
                     f'calculator process')
@@ -717,9 +724,9 @@ class FPGAMaster(object):
                     gc.update_gains(np.array(sids), np.array(rms))
                     self.gain_calc_metrics.add('fpga_gains_done', value=np.sum(gc.done))
                     for j, sid in enumerate(sids):
-                        if sid not in sid_index_map:
+                        if sid not in local_sid_index_map:
                             continue
-                        bix = sid_index_map[sid]
+                        bix = local_sid_index_map[sid]
                         cid = channel_ids[bix]
                         self.gain_calc_metrics.add(
                             'fpga_gain_calc_rms',
@@ -731,17 +738,51 @@ class FPGAMaster(object):
                             value=gc.percent_done())
 
                 filtered_gains, mask = gc.get_filtered_gains()
-                await self.fpgas.set_gains_async(gains=filtered_gains, bank=0, when='now')
                 self.log.info(
                     f'{self!r}: *** Gain calculator : Finished computing direct '
                     f'gains for {len(filtered_gains)} channels.')
+                return filtered_gains
 
-            await asyncio.gather(*[
-                direct_gains(
-                    raw_acq_server,
-                    server_channel_ids[raw_acq_server_name],
-                    server_stream_ids[raw_acq_server_name])
-                for raw_acq_server_name, raw_acq_server in self.raw_acq.items()])
+            # A capture during which an ADC clipped measures a wrong RMS. Clear the ADC
+            # overrange/overvoltage flags, capture, and use the gains only if no target channel
+            # raised a flag meanwhile; otherwise capture again. All servers' gains are written
+            # together, once, so a failure writes nothing.
+            for attempt in range(1, self.GAIN_ADC_FLAG_ATTEMPTS + 1):
+                for ib, _ in ib_chans:
+                    gpio = ib.fpga.GPIO
+                    gpio.ADC_OR_CLEAR = 0xff
+                    gpio.ADC_OR_CLEAR = 0
+                    gpio.ADC_OV_CLEAR = 0xff
+                    gpio.ADC_OV_CLEAR = 0
+                gain_sets = await asyncio.gather(*[
+                    direct_gains(
+                        raw_acq_server,
+                        server_channel_ids[raw_acq_server_name],
+                        server_stream_ids[raw_acq_server_name])
+                    for raw_acq_server_name, raw_acq_server in self.raw_acq.items()
+                    if server_channel_ids[raw_acq_server_name]])
+                flagged = []
+                for ib, chans in ib_chans:
+                    gpio = ib.fpga.GPIO
+                    adc_or, adc_ov = int(gpio.ADC_OR), int(gpio.ADC_OV)
+                    mask = sum(1 << int(ch) for ch in chans)
+                    if (adc_or | adc_ov) & mask:
+                        flagged.append(
+                            f'board={ib.get_id()} channels={list(chans)} mask=0x{mask:02x} '
+                            f'ADC_OR=0x{adc_or:02x} ADC_OV=0x{adc_ov:02x}')
+                if not flagged:
+                    gains = {}
+                    for gain_set in gain_sets:
+                        gains.update(gain_set)
+                    await self.fpgas.set_gains_async(gains=gains, bank=0, when='now')
+                    break
+                self.log.warning(
+                    f'{self!r}: ADC flags were raised during direct gain capture attempt '
+                    f'{attempt}/{self.GAIN_ADC_FLAG_ATTEMPTS}; retrying. {"; ".join(flagged)}')
+            else:
+                raise RuntimeError(
+                    f'ADC flags remained set after {self.GAIN_ADC_FLAG_ATTEMPTS} direct gain capture '
+                    f'attempts; no gains were written. Reduce the input level. {"; ".join(flagged)}')
         finally:
             await self.set_fpga_data_capture(targets=targets, source=None)
 

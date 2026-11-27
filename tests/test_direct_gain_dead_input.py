@@ -37,7 +37,8 @@ class _Board:
         scaler = SimpleNamespace(update_config=lambda: scaler_config)
         self.fpga = SimpleNamespace(
             NUMBER_OF_FREQUENCY_BINS=N_BINS, CAPTURE_TYPE='PROBER',
-            _capture_pkt_frames_per_burst=2, chan=[SimpleNamespace(SCALER=scaler)] * 2)
+            _capture_pkt_frames_per_burst=2, chan=[SimpleNamespace(SCALER=scaler)] * 2,
+            GPIO=SimpleNamespace(ADC_OR=0, ADC_OV=0, ADC_OR_CLEAR=0, ADC_OV_CLEAR=0))
 
     def get_id(self):
         return (0, 1)
