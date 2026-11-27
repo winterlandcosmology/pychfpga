@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from wtl.namespace import NameSpace
 
 from pychfpga.common.state import State
 from pychfpga.fpga_master import FPGAMaster
@@ -77,6 +78,7 @@ def _master(boards):
 
     master = object.__new__(FPGAMaster)
     master.log = logging.getLogger('test_gain_adc_guard')
+    master.config = NameSpace({'fpga': {'raw_data_capture': {'capture_rate': 21}}})
     master.fpgas = SimpleNamespace(
         ib=boards,
         get_iceboards=lambda targets, lane_type: {b: [0, 1] for b in boards},

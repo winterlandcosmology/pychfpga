@@ -72,7 +72,7 @@ def test_gain_capture_refuses_a_burst_shorter_than_the_capture_mode_needs():
 
     with pytest.raises(ValueError, match='frames_per_burst to 2'):
         asyncio.run(fm.compute_direct_gains(targets=None, scaler_cap_data_type='fft_2x'))
-    assert restored == [dict(targets=None, source=None)]  # the gain capture is undone
+    assert restored == [dict(targets=None, capture_rate=23, source=None)]  # the gain capture is undone
 
 
 def _fpga(capture_type, bins_per_word=2):

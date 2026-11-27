@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from wtl.namespace import NameSpace
 
 from pychfpga.calculate_gains import DirectGainCalc
 from pychfpga.common.state import State
@@ -61,6 +62,7 @@ def _master(rms):
 
     master = object.__new__(FPGAMaster)
     master.log = logging.getLogger('test')
+    master.config = NameSpace({'fpga': {'raw_data_capture': {'capture_rate': 21}}})
     master.fpgas = SimpleNamespace(
         ib=[board],
         get_iceboards=lambda targets, lane_type: {board: [0, 1]},
@@ -87,7 +89,7 @@ def test_direct_gains_write_and_restore_the_capture():
     _compute(master)
 
     assert [name for name, _ in events] == ['gain-capture', 'set-gains', 'restore-capture']
-    assert events[-1][1] == dict(targets=[('*',)], source=None)
+    assert events[-1][1] == dict(targets=[('*',)], capture_rate=21, source=None)
 
 
 def test_dead_input_writes_floor_gains_and_restores_the_capture():
@@ -98,7 +100,7 @@ def test_dead_input_writes_floor_gains_and_restores_the_capture():
     assert [name for name, _ in events] == ['gain-capture', 'set-gains', 'restore-capture']
     gains = events[1][1]['gains']
     np.testing.assert_array_equal(gains[(0, 1, 1)][0], np.full(N_BINS, 1.5 * np.sqrt(2) * 2.0**28))
-    assert events[-1][1] == dict(targets=[('*',)], source=None)
+    assert events[-1][1] == dict(targets=[('*',)], capture_rate=21, source=None)
 
 
 def test_a_failed_calibration_still_restores_the_capture():

@@ -195,6 +195,8 @@ class FPGAMaster(object):
 
         self.gain_calc_metrics = Metrics()
         self.gain_hdf5 = None
+        # Held by a gain calculation, which owns the raw-data capture until it restores it
+        self._gain_operation_lock = asyncio.Lock()
 
 
     def __repr__(self):
@@ -593,29 +595,46 @@ class FPGAMaster(object):
                             initial_gains=[('*', [1.0, 22])],
                             scaler_cap_data_type=None,
                             post_gain_bits=None,
-                            target_rms=None):
-        """Compute digital gains using the direct or legacy iterative method."""
+                            target_rms=None,
+                            serial=False):
+        """Compute digital gains using the direct or legacy iterative method.
+
+        Only one gain calculation runs at a time: it owns the raw-data capture until it
+        restores it, so a second request raises instead of interleaving with the first.
+
+        ``serial=True`` (used by `serial_compute_gains`) treats ``targets`` as a list of
+        groups calibrated one after the other. The direct method does so within one gain
+        capture phase.
+        """
         if not enable:
             return
-        if method == 'iterative':
-            return await self.compute_iterative_gains(
+        if self._gain_operation_lock.locked():
+            raise RuntimeError('A gain calculation is already in progress')
+        async with self._gain_operation_lock:
+            if method == 'iterative':
+                for group in (targets if serial else [targets]):
+                    if serial:
+                        self.log.info(f"{self!r}: serial_compute_gains: Computing gains for target: {group}")
+                    await self.compute_iterative_gains(
+                        targets=[group] if serial else group,
+                        capture_rate=capture_rate,
+                        save_gains=save_gains,
+                        noise_injection=noise_injection,
+                        number_of_fft_averages=number_of_fft_averages,
+                        number_of_gain_update_iterations=number_of_gain_update_iterations,
+                        weight=weight,
+                        initial_gains=initial_gains)
+                return
+            return await self.compute_direct_gains(
                 targets=targets,
                 capture_rate=capture_rate,
                 save_gains=save_gains,
                 noise_injection=noise_injection,
                 number_of_fft_averages=number_of_fft_averages,
-                number_of_gain_update_iterations=number_of_gain_update_iterations,
-                weight=weight,
-                initial_gains=initial_gains)
-        return await self.compute_direct_gains(
-            targets=targets,
-            capture_rate=capture_rate,
-            save_gains=save_gains,
-            noise_injection=noise_injection,
-            number_of_fft_averages=number_of_fft_averages,
-            scaler_cap_data_type=scaler_cap_data_type,
-            post_gain_bits=post_gain_bits,
-            target_rms=target_rms)
+                scaler_cap_data_type=scaler_cap_data_type,
+                post_gain_bits=post_gain_bits,
+                target_rms=target_rms,
+                serial=serial)
 
     GAIN_ADC_FLAG_ATTEMPTS = 10  # gain captures tried before giving up on raised ADC flags
 
@@ -627,11 +646,16 @@ class FPGAMaster(object):
                                    number_of_fft_averages=100,
                                    scaler_cap_data_type=None,
                                    post_gain_bits=None,
-                                   target_rms=None):
+                                   target_rms=None,
+                                   serial=False):
         """Compute exact float digital gains in one shot from full-resolution FFT RMS.
 
         ``scaler_cap_data_type=None`` selects the platform's gain capture mode (ICE fft_full,
         CRS fft_2x; see ``_gain_capture_data_type``).
+
+        With ``serial=True``, ``targets`` is a list of groups: the gain capture is set up
+        once for all of them, each group is calibrated and written in turn, and the normal
+        capture is restored once at the end.
         """
         ib_chans = self.fpgas.get_iceboards(targets, lane_type='chan').items()
         if not ib_chans:
@@ -652,22 +676,19 @@ class FPGAMaster(object):
             raise AttributeError('Noise injection settings are not yet '
                                  'supported for gain computations')
 
-        # Restore the normal raw-data capture however the calibration ends: a failure (e.g.
-        # an input with no usable RMS) used to leave the boards in the fast gain capture.
-        try:
-            await self._configure_gain_scaler_capture(
-                targets=targets,
-                scaler_cap_data_type=scaler_cap_data_type,
-                capture_rate=capture_rate)
+        if target_rms is None:
+            target_rms = 1.5 * np.sqrt(2)
 
+        async def calibrate(group_targets):
+            """Capture, compute and write the gains of ``group_targets`` (gain capture set up)."""
+            ib_chans = self.fpgas.get_iceboards(group_targets, lane_type='chan').items()
+            group_post_gain_bits = post_gain_bits
             server_channel_ids, server_stream_ids, _, _, _ = (
                 self._collect_gain_calc_server_maps(ib_chans))
 
             first_ib, _ = next(iter(ib_chans))
             n_bins = int(first_ib.fpga.NUMBER_OF_FREQUENCY_BINS)
 
-            if target_rms is None:
-                target_rms = 1.5 * np.sqrt(2)
             first_ch = sorted(next(iter(ib_chans))[1])[0]
             scaler_cfg = first_ib.fpga.chan[first_ch].SCALER.update_config()
             # Validate before capturing: a multi-frame capture mode needs that many consecutive
@@ -679,13 +700,13 @@ class FPGAMaster(object):
                     f'{self!r}: gain capture mode {scaler_cap_data_type!r} needs {interleave} frames per '
                     f'burst but the capture profile sends {burst}. Set '
                     f'fpga.raw_data_capture.frames_per_burst to {interleave} (or more) in the config.')
-            if post_gain_bits is None:
+            if group_post_gain_bits is None:
                 # Derive the scale from the capture just configured: the RMS is measured on the top
                 # fmt_data_width bits of the FFT (ICE fft_2x: 16 of 24 -> 28; CRS: 32 -> 44).
-                post_gain_bits = calculate_gains.post_gain_bits_for_capture(
+                group_post_gain_bits = calculate_gains.post_gain_bits_for_capture(
                     scaler_cfg.capture_format.fmt_data_width,
                     output_bits=8 if scaler_cfg.eight_bit else 4)
-                self.log.info(f'{self!r}: *** Gain calculator : post_gain_bits={post_gain_bits} '
+                self.log.info(f'{self!r}: *** Gain calculator : post_gain_bits={group_post_gain_bits} '
                               f'(capture data width {scaler_cfg.capture_format.fmt_data_width})')
 
             wait_time = min(
@@ -704,7 +725,7 @@ class FPGAMaster(object):
                     channel_ids=channel_ids,
                     stream_ids=stream_ids,
                     target_rms=target_rms,
-                    post_gain_bits=post_gain_bits,
+                    post_gain_bits=group_post_gain_bits,
                     n_bins=n_bins)
                 await server.start_fft_rms(
                     stream_ids=stream_ids,
@@ -783,8 +804,23 @@ class FPGAMaster(object):
                 raise RuntimeError(
                     f'ADC flags remained set after {self.GAIN_ADC_FLAG_ATTEMPTS} direct gain capture '
                     f'attempts; no gains were written. Reduce the input level. {"; ".join(flagged)}')
+
+        # Restore the normal raw-data capture however the calibration ends: a failure (e.g.
+        # raised ADC flags) used to leave the boards in the fast gain capture.
+        try:
+            await self._configure_gain_scaler_capture(
+                targets=targets,
+                scaler_cap_data_type=scaler_cap_data_type,
+                capture_rate=capture_rate)
+            for group in (targets if serial else [targets]):
+                if serial:
+                    self.log.info(f"{self!r}: serial_compute_gains: Computing gains for target: {group}")
+                await calibrate([group] if serial else group)
         finally:
-            await self.set_fpga_data_capture(targets=targets, source=None)
+            await self.set_fpga_data_capture(
+                targets=targets,
+                capture_rate=self.config.fpga.raw_data_capture.get('capture_rate', 23),
+                source=None)
 
         if save_gains:
             self.log.info(f'{self!r}: *** Gain calculator : saving gains')
@@ -1057,10 +1093,9 @@ class FPGAMaster(object):
         if targets is None:
             targets = [[icecrate.crate_number, "*", "*"] for icecrate in self.fpgas.ic]
 
-        # Loop over targets
-        for group in targets:
-            self.log.info(f"{self!r}: serial_compute_gains: Computing gains for target: {group}")
-            await self.compute_gains(targets=[group], **params)
+        # One gain operation for all groups: the direct method sets up the gain capture once,
+        # calibrates the groups in turn and restores the normal capture once.
+        await self.compute_gains(targets=targets, serial=True, **params)
 
 
     async def start_hdf5_capture(self,
@@ -2323,14 +2358,35 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
         if not (self.fpga_master and self.fpga_master.state == 'on' and self.fpga_master.fpgas):
             self.log.warning(f"{self!r}: FPGA array is not ready to accept command")
             return dict(message="FPGA not ready")
+        if self._gain_task_running():
+            return aiohttp.web.json_response(
+                dict(error='A gain calculation is already in progress'), status=409)
 
-        try:
-            # Run compute_gains() in the background so we can return immediately.
-            self.compute_gains_future = asyncio.create_task(self.fpga_master.compute_gains(**params))
-            return dict(message='Gains update in progress')
-        except Exception as e:
-            self.log.error(f'{self!r}: compute_gains error: {e}')
-            raise
+        # Use the config file's `compute_gains` values for any argument not given in the call,
+        # as serial-compute-gains does (the method defaults are not the configured rate and mode).
+        for key, val in self.fpga_master.config.fpga.compute_gains.items():
+            params.setdefault(key, val)
+
+        # Run compute_gains() in the background so we can return immediately.
+        self._start_gain_task(self.fpga_master.compute_gains(**params))
+        return dict(message='Gains update in progress')
+
+    def _gain_task_running(self):
+        """True while a gain calculation started from this server is running."""
+        task = getattr(self, 'compute_gains_future', None)
+        return task is not None and not task.done()
+
+    def _start_gain_task(self, coro):
+        """Run a gain calculation in the background and log it if it fails.
+
+        Nothing awaits the task, so without the callback a failure (e.g. persistent ADC flags)
+        would only appear as "Task exception was never retrieved", if at all.
+        """
+        def log_failure(task):
+            if not task.cancelled() and task.exception() is not None:
+                self.log.error(f'{self!r}: background gain calculation failed: {task.exception()!r}')
+        self.compute_gains_future = asyncio.create_task(coro)
+        self.compute_gains_future.add_done_callback(log_failure)
 
     @endpoint('set-data-capture')
     async def set_data_capture(self, **params):
@@ -2352,6 +2408,10 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
         if not (self.fpga_master and self.fpga_master.state == 'on' and self.fpga_master.fpgas):
             self.log.warning(f"{self!r}: FPGA array is not ready to accept command")
             return dict(message="FPGA not ready")
+        if self.fpga_master._gain_operation_lock.locked():
+            return aiohttp.web.json_response(
+                dict(error='Data capture configuration is busy: a gain calculation currently '
+                           'controls the capture source'), status=409)
 
         await self.fpga_master.set_fpga_data_capture(**params)
         return dict(message='Data capture updated')
@@ -2418,6 +2478,10 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
             self.log.warning(f"{self!r}: FPGA array is not ready to accept command")
             return dict(message="FPGA not ready")
 
+        if self._gain_task_running():
+            return aiohttp.web.json_response(
+                dict(error='A gain calculation is already in progress'), status=409)
+
         # Set any `compute_gain` keyword arguments not provided in the endpoint call
         # to the value in the config file
         for key, val in self.fpga_master.config.fpga.compute_gains.items():
@@ -2426,7 +2490,7 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
 
         # Compute gains. Run serial_compute_gains() in the background, as compute-gains does: the
         # coroutine was stored without being scheduled, so it never ran.
-        self.compute_gains_future = asyncio.create_task(self.fpga_master.serial_compute_gains(**params))
+        self._start_gain_task(self.fpga_master.serial_compute_gains(**params))
 
         return dict(message='Serial gain update in progress')
 
