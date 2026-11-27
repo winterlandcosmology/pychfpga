@@ -20,6 +20,7 @@ test_config:
         funcgen_test: [corr16]
         fft_test: [corr16]
         corr_test: [corr16]
+        gain_test: [corr16]
 
     # GPIO / firmware geometry for collection-time eval. Must match the live
     # board (post-connect assert). CAPTURE_WIDTH is the test capture path.
