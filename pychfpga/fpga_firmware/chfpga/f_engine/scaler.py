@@ -96,6 +96,7 @@ class SCALER(MMI):
         super().__init__(router=router, router_port=router_port, instance_number=instance_number)
         self.config = config
         self.cached_gain_table = {}
+        self.cached_gain_log = {}
         self.cached_gain_timestamp = {}
 
     def reset(self):
@@ -379,10 +380,8 @@ class SCALER(MMI):
             if log_gain is not None:
                 self.set_shift_left(bank, int(log_gain))
 
-            self.cached_gain_table[bank] = gains
-            self.cached_gain_timestamp[bank] = time.time() if gain_timestamp is None else gain_timestamp
-
             actual_gains = gains  # excludes log gain
+            cached_log = None if log_gain is None else int(log_gain)
 
             gains_in_native_order = self.fft.natural_to_fft_order(gains) # reorder into the FPGA's internal bin order
             gain_string = np.reshape(np.vstack((gains_in_native_order.imag, gains_in_native_order.real)).T, 2 * total_bins).astype('<i2').tobytes()
@@ -414,10 +413,11 @@ class SCALER(MMI):
                 glin = gains.astype(np.int16)
                 glog = np.int16(glog)
                 gain_words = (glog.astype(np.uint16) << 11) | glin
-                # includes auto-computed log gain. In float64: glog is int16 here, and
-                # 2**(glog + glog_common) overflowed to 0 for exponents >= 15.
-                actual_gains = 2.0**(glog.astype(np.float64) + glog_common) * gains
-                
+                # includes auto-computed log gain, decoded from the words written (the truncated
+                # mantissa), as the firmware and an uncached readback see them. In float64: glog
+                # is int16 here, and 2**(glog + glog_common) overflowed to 0 for exponents >= 15.
+                actual_gains = 2.0**(glog.astype(np.float64) + glog_common) * glin
+                cached_log = -1
 
             else: # use linear + log gains
                 self.USE_FLOAT_GAINS = 0
@@ -430,9 +430,9 @@ class SCALER(MMI):
 
                 gain_words = gains.astype(np.int16)
                 actual_gains = gain_words.astype(float) # excludes log gain
+                cached_log = log_gain
 
-            self.cached_gain_table[bank] = actual_gains.astype(float)
-            self.cached_gain_timestamp[bank] = time.time() if gain_timestamp is None else gain_timestamp
+            actual_gains = actual_gains.astype(float)
 
             gain_words_in_native_order = self.fft.natural_to_fft_order(gain_words) # reorder into the FPGA's internal bin order
             gain_string = gain_words_in_native_order.astype('<i2').tobytes()
@@ -443,6 +443,14 @@ class SCALER(MMI):
             self.write_ram(0, gain_string[512 * page: 512 * (page + 1)])
 
         self.READ_COEFF_BANK = bank
+
+        # Cache only after every RAM page and the active-bank register were written: a failed
+        # upload must not leave a cache (and so a gain archive) describing gains that were
+        # never applied. The log gain is cached too (-1 in float mode), so that archiving reads
+        # no gain-mode registers.
+        self.cached_gain_table[bank] = actual_gains
+        self.cached_gain_log[bank] = cached_log
+        self.cached_gain_timestamp[bank] = time.time() if gain_timestamp is None else gain_timestamp
 
         return actual_gains
 
@@ -481,9 +489,10 @@ class SCALER(MMI):
         gain_table = []   # np.zeros(self.fpga.NUMBER_OF_FREQUENCY_BINS, complex)
 
         if self.USE_COMPLEX_GAINS:
-            pages_per_bank = 8
-            for page in range(pages_per_bank):  # there are 8 pages of coefficients per bank
-                self.WRITE_COEFF_BANK = pages_per_bank * bank + page  # Sets which page/bank being read? Not sure if will work...
+            # 4 bytes per bin, 512-byte pages, addressed as set_gain_table writes them.
+            pages_per_bank = (self.fpga.NUMBER_OF_FREQUENCY_BINS * 4 + 511) // 512
+            for page in range(pages_per_bank):
+                self.set_page(pages_per_bank * bank + page)
 
                 # TODO: Read_ram now requires specifying the type of data the following line will fail
                 page_table = self.read_ram(0, length=512)
@@ -496,20 +505,17 @@ class SCALER(MMI):
 
         else: # if we don't have complex gains, it's 16-bit or floating point real gains.
 
-            # First, read the 16-bit values for each bin in the bank.
-            pages_per_bank = 32
-            for page in range(32):  # there are 32 pages of coefficients per bank
-
-                abs_page = pages_per_bank * bank + page
-
-                self.WRITE_COEFF_BANK_A = abs_page & 0b1111
-                self.WRITE_COEFF_BANK_B = (abs_page >> 4) & 1
-                self.WRITE_COEFF_BANK_C = (abs_page >> 5) & 1
+            # First, read the 16-bit values for each bin in the bank: 2 bytes per bin, 512-byte
+            # pages, addressed as set_gain_table writes them (32 pages read 8x the table).
+            pages_per_bank = (self.fpga.NUMBER_OF_FREQUENCY_BINS * 2 + 511) // 512
+            for page in range(pages_per_bank):
+                self.set_page(pages_per_bank * bank + page)
 
                 page_table = self.read_ram(0, length=512//2, type = '<u2')
                 # for ix in range(256):  # there are 256 coefficients per page (2 bytes per coeff = 512 bytes total per page)
                 #     g = struct.unpack('<hh', page_table[2 * ix: 2 * ix + 2])
                 gain_table.append(page_table.tolist())
+            gain_table = np.asarray(gain_table, dtype=np.uint16).reshape(-1)  # one word per bin
 
             # Decode floating point values if needed.
             if self.USE_FLOAT_GAINS:

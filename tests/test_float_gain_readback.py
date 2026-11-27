@@ -18,11 +18,13 @@ class _FakeScaler(SCALER):
 
     USE_COMPLEX_GAINS = 0
     USE_FLOAT_GAINS = 0
+    READ_COEFF_BANK = 0
 
     def __init__(self):
         self.fpga = SimpleNamespace(NUMBER_OF_FREQUENCY_BINS=1024)
         self.fft = SimpleNamespace(natural_to_fft_order=lambda x: x)
         self.cached_gain_table = {}
+        self.cached_gain_log = {}
         self.cached_gain_timestamp = {}
         self.shift_left = {}
         self.written = []
@@ -32,6 +34,9 @@ class _FakeScaler(SCALER):
 
     def get_shift_left(self, bank=0):
         return self.shift_left.get(bank, 0)
+
+    def set_page(self, page):
+        self.page = page
 
     def write_ram(self, *args, **kwargs):
         self.written.append((args, kwargs))
@@ -46,10 +51,7 @@ class _FakeScaler(SCALER):
 def test_large_float_gains_are_cached_as_set():
     scaler = _FakeScaler()
     gains = 2.2e8 * np.linspace(0.9, 1.1, 1024)   # combined exponent 17
-    try:
-        scaler.set_gain_table(gains.copy(), bank=0, log_gain=-1)
-    except Exception:  # the register upload after the cache update may need more fakes
-        pass
+    scaler.set_gain_table(gains.copy(), bank=0, log_gain=-1)
     cached = scaler.cached_gain_table[0]
     np.testing.assert_allclose(cached, gains, rtol=2**-10)
 

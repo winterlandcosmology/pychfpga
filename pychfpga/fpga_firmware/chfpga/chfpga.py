@@ -4853,9 +4853,14 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         gain_list = []
         for chan in self.get_channelizers():
 
-            fp_gains_enabled = chan.SCALER.USE_FLOAT_GAINS
-
             glin = chan.SCALER.get_gain_table(bank=bank, use_cache=use_cache)
+            # The cache holds the log gain that set_gain_table wrote (-1 in float mode), so a
+            # cached read (save_gains) needs no gain-mode register reads.
+            cached_log = getattr(chan.SCALER, 'cached_gain_log', {}).get(bank)
+            if use_cache and cached_log is not None:
+                fp_gains_enabled = cached_log == -1
+            else:
+                fp_gains_enabled = chan.SCALER.USE_FLOAT_GAINS
 
             if fp_gains_enabled:
                 '''
@@ -4866,6 +4871,8 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                 self.logger.debug(f'Floating point gains enabled on slot {self.slot}, channel {chan.chan_number}')
                 glog = -1  # as documented above (and as vb/hirax/ct returns); was 0
 
+            elif use_cache and cached_log is not None:
+                glog = cached_log
             else:
                 glog = chan.SCALER.get_shift_left(bank)
 
