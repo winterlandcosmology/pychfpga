@@ -1567,6 +1567,16 @@ class FPGAMaster(object):
         # save the time of frame0 after sync
         self.frame0_irigb_time = self.fpgas.get_sync_timestamp()
 
+        if corr_config and corr_config.enable:
+            # The final sync ends the integration in progress early; if its readout is still
+            # running, UCORR latches the overrun flag (about one startup in two on SN0516).
+            # Clear it once that readout is over (3 integrations), so rows from here on report
+            # only real overruns.
+            await asyncio.sleep(3 * self.corr_firmware_integration_period * self.SECONDS_PER_FRAME)
+            flagged = await self.fpgas.reset_correlator_overrun_async()
+            if flagged:
+                self.log.info(f'{self!r}: overrun flag latched by the final sync on {flagged}; cleared')
+
 
         #######
         # Fom now on, we do not have to sync the array anymore
@@ -1624,7 +1634,9 @@ class FPGAMaster(object):
             # a second; when one lands during a correlator readout it latches the overrun
             # flag, which then marks every packet for the whole run (SN0516, 2026-11-25).
             # Clear it once startup is done so it reports only overruns during data taking.
-            await self.fpgas.reset_correlator_overrun_async()
+            flagged = await self.fpgas.reset_correlator_overrun_async()
+            if flagged:
+                self.log.info(f'{self!r}: overrun flag set before recording on {flagged}; cleared')
             self.log.info("Starting Correlator HDF5 data capture")
             await self.start_corr_hdf5_capture()
 

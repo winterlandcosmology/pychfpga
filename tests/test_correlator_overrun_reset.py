@@ -23,23 +23,38 @@ def test_reset_overrun_pulses_the_overrun_reset_bit():
 
 
 class _UCorr:
-    def __init__(self):
+    def __init__(self, overrun=0):
         self.resets = 0
+        self.OVERRUN = overrun
 
     def reset_overrun(self):
         self.resets += 1
+        self.OVERRUN = 0
+
+
+def _board(slot, corr):
+    return SimpleNamespace(CORR=corr, get_id=lambda: (0, slot))
 
 
 def test_array_reset_clears_every_board_with_an_overrun_flag():
     ucorr_a, ucorr_b = _UCorr(), _UCorr()
     boards = [
-        SimpleNamespace(CORR=ucorr_a),
-        SimpleNamespace(CORR=SimpleNamespace()),   # CORR44: no overrun flag
-        SimpleNamespace(CORR=None),                # no correlator in this firmware
-        SimpleNamespace(CORR=ucorr_b),
+        _board(1, ucorr_a),
+        _board(2, SimpleNamespace()),   # CORR44: no overrun flag
+        _board(3, None),                # no correlator in this firmware
+        _board(4, ucorr_b),
     ]
     array = SimpleNamespace(ib=boards)
 
     asyncio.run(chFPGAArrayMethods.reset_correlator_overrun_async(array))
 
     assert (ucorr_a.resets, ucorr_b.resets) == (1, 1)
+
+
+def test_array_reset_reports_the_boards_whose_flag_was_set():
+    """fpga_master logs these, so every run shows which step latched the flag."""
+    boards = [_board(1, _UCorr(overrun=0)), _board(2, _UCorr(overrun=1)), _board(3, SimpleNamespace())]
+    array = SimpleNamespace(ib=boards)
+
+    assert asyncio.run(chFPGAArrayMethods.reset_correlator_overrun_async(array)) == [(0, 2)]
+    assert asyncio.run(chFPGAArrayMethods.reset_correlator_overrun_async(array)) == []

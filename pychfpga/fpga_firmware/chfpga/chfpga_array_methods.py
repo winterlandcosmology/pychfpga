@@ -872,12 +872,19 @@ class chFPGAArrayMethods(ArrayMethods):
         that follow ``start_correlators_async`` (the raw-capture start, the final sync) can
         trigger it once. Boards whose correlator has no overrun flag (CORR44) or no
         correlator are skipped.
+
+        Returns:
+            list: the ids of the boards whose flag was set before it was cleared.
         """
+        flagged = []
         for mb in self.ib:
             corr = getattr(mb, 'CORR', None)
             if hasattr(corr, 'reset_overrun'):
+                if corr.OVERRUN:
+                    flagged.append(mb.get_id())
                 corr.reset_overrun()
             await asyncio.sleep(0)
+        return flagged
 
  
 

@@ -681,9 +681,15 @@ class UCorrPacketProcessor(PacketProcessorBase):
                 f"carry={self.carry_len}, overrun={self.overrun}"
             )
         if self.overrun:
+            # Name the flagged rows, so a startup row can be told from a recorded one
+            # (the flag itself is not saved in the HDF5 files).
+            flagged_rows = [
+                int(self.ts_array[row]) for row in range(self.out_rows.start, self.out_rows.stop)
+                if self.overrun_row[row]]
             print(
                 "*** Warning: the correlator experienced an overrun condition. "
-                "All products could not be sent within the hardware integration period."
+                "All products could not be sent within the hardware integration period. "
+                f"Integrations: {flagged_rows}"
             )
             self.overrun = 0
 

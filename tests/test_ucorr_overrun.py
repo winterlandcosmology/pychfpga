@@ -130,7 +130,9 @@ def test_overrun_on_emitted_row_warns(capsys):
     pr.n_stored = 1
     proc.process_udp_packets(update_config=False)
     assert proc.n_out == 1
-    assert "*** Warning: the correlator experienced an overrun condition." in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "*** Warning: the correlator experienced an overrun condition." in out
+    assert "Integrations: [10]" in out   # names the flagged row
 
 
 def test_overrun_on_carry_does_not_warn_for_clean_emit(capsys):
@@ -165,7 +167,23 @@ def test_overrun_on_carry_warns_when_that_row_emits(capsys):
     pr.n_stored = 1
     proc.process_udp_packets(update_config=False)
     assert proc.n_out >= 1
-    assert "*** Warning: the correlator experienced an overrun condition." in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "*** Warning: the correlator experienced an overrun condition." in out
+    assert "Integrations: [10]" in out   # integ key of ts 20-21 at soft period 2
+
+
+def test_overrun_warning_names_only_the_flagged_rows(capsys):
+    """The flag is not saved in the HDF5 files: the warning says which rows it covers."""
+    proc, pr = _make_processor()
+    for i, (ts, flags) in enumerate([(10, 0x01), (11, 0), (12, 0x01)]):
+        _write_header(pr.buf[i], ts=ts, flags=flags)
+    pr.pkt_len[:3] = 15
+    pr.n_stored = 3
+    proc.process_udp_packets(update_config=False)
+    assert proc.n_out == 3
+    out = capsys.readouterr().out
+    assert out.count("*** Warning: the correlator experienced an overrun condition.") == 1
+    assert "Integrations: [10, 12]" in out
 
 
 def test_identity_carry_accumulates_counts():
