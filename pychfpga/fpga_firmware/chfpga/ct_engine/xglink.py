@@ -222,6 +222,15 @@ class GTX(MMI):
         """No-op."""
         return self
 
+    def get_prbs_error_ctr(self):
+        """PRBS checker error count (API parity with :meth:`cge.CGEChannel.get_prbs_error_ctr`).
+
+        On ICE backplane GTXes this count reads 0xFFFFFFFF or a fixed rate on links that are
+        clean under traffic (crate 012, 2026-10-16), so it is not a usable bit-error rate there;
+        ``test_backplane_error_rate`` measures live-traffic CRC errors instead.
+        """
+        return int(self.ERR_CTR)
+
     def init(self):
         """ Initializes the GTX CHANNEL block"""
         # self.logger.info('Initializing GTX_CHANNEL  #%i' % self.instance_number)
