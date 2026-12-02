@@ -144,21 +144,40 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
     @endpoint('status')
     async def status(self):
         self.log.info(f'{self!r}: getting status request')
-        return dict(started=self.receiver.is_running() if self.receiver else False)
+        """Return ``started`` (sockets open and receive thread alive), ``receiving`` and ``error``.
+
+        ``error`` is the exception that stopped the receive thread, if it stopped. ``started`` is False
+        then, so fpga_master restarts the receiver.
+        """
+        if not self.receiver:
+            return dict(started=False, receiving=False, error=None)
+        receiving = self.receiver.is_receiving()
+        return dict(started=self.receiver.is_running() and receiving, receiving=receiving,
+                    error=self.receiver.receive_error)
 
     @endpoint('get-packets')
     async def get_packets(self):
         self.log.info(f'{self!r}: received get_packets command')
         await self.receiver.processors["raw"].adc.get_data_async()
 
-    @endpoint('start-fft-rms')
-    async def start_fft_rms(self, stream_ids=[], target_gain_bank=0, number_of_frames=100):
-        self.log.info(f'{self!r}: received start_fft_rms command')
+    @endpoint('start-fft')
+    async def start_fft(self, stream_ids=[], target_gain_bank=0, number_of_frames=100):
+        """Start integrating SCALER/FFT spectra on the given stream IDs.
+
+        Each channel integrates ``number_of_frames`` complete spectra; frames with missing packets are
+        skipped. Poll ``get-fft-status`` until the channels are done, then read the result once with
+        ``get-fft``.
+
+        Example::
+
+            curl -H "Content-Type: application/json" -X POST http://localhost:54322/start-fft -d '{"stream_ids": [16, 17], "number_of_frames": 10}'
+        """
+        self.log.info(f'{self!r}: received start_fft command')
         raw_proc = self.receiver.processors.get("raw")
         if raw_proc is None:
             raise RuntimeError("raw processor is not running; call /start first")
         fft = raw_proc.fft
-        await fft.start_fft_rms_async(
+        await fft.start_fft_async(
             stream_ids=stream_ids,
             target_gain_bank=target_gain_bank,
             number_of_frames=number_of_frames)
@@ -168,19 +187,40 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
             target_gain_bank=target_gain_bank,
         )
 
-    @endpoint('get-fft-rms')
-    async def get_fft_rms(self):
+    @endpoint('get-fft')
+    async def get_fft(self, quantity=None):
+        """Return the integrated spectra of the channels that are done (one-shot).
+
+        Parameters:
+
+            quantity (str): ``'rms'`` (per-bin ``sqrt(mean(re^2 + im^2))``), ``'mean_mag'`` (per-bin
+                ``mean(|x|)``) or ``'both'``. Required.
+
+        Returns:
+
+            dict: ``stream_ids`` (list), plus ``rms`` and/or ``mean_mag`` (one list of bins per stream
+            ID). Channels returned are cleared, so ask for ``'both'`` if you need both.
+
+        Example::
+
+            curl -H "Content-Type: application/json" -X POST http://localhost:54322/get-fft -d '{"quantity": "mean_mag"}'
+        """
         raw_proc = self.receiver.processors.get("raw")
         if raw_proc is None:
-            return ([], [])
-        ix, rms = await raw_proc.fft.get_fft_rms_async()
-        if ix.size:
-            self.log.info(f'{self!r}: get_fft_rms returning {ix.size} channel(s)')
-        return (ix.tolist(), rms.tolist())
+            raise RuntimeError("raw processor is not running; call /start first")
+        out = await raw_proc.fft.get_fft_async(quantity)
+        if out['stream_ids'].size:
+            self.log.info(f'{self!r}: get_fft returning {out["stream_ids"].size} channel(s)')
+        return {key: value.tolist() for key, value in out.items()}
 
-    @endpoint('get-fft-rms-status')
-    async def get_fft_rms_status(self):
-        """Return in-progress FFT RMS acquisition state (for live monitoring)."""
+    @endpoint('get-fft-status')
+    async def get_fft_status(self):
+        """Return the state of the FFT integration in progress (for live monitoring).
+
+        Example::
+
+            curl http://localhost:54322/get-fft-status
+        """
         raw_proc = self.receiver.processors.get("raw")
         if raw_proc is None:
             return []
@@ -201,6 +241,13 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
                 ))
         return dict(channels=rows, diagnostics=diag)
 
+    def _corr_processor(self):
+        """Return the firmware-correlator processor, or raise if the array has no firmware correlator."""
+        corr = self.receiver.processors.get("corr") if self.receiver else None
+        if corr is None:
+            raise RuntimeError('There is no firmware correlator in this array (or raw_acq is not started)')
+        return corr
+
     @endpoint('start-corr-hdf5')
     async def start_corr_hdf5(self,
                               base_dir=None,
@@ -213,7 +260,7 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
                               software_integration_period=None,
                               ):
         self.log.debug(f'{self!r}: Starting correlator data capture (calling receiver.processors["corr"].start_corr_hdf5)')
-        self.receiver.processors["corr"].start_corr_hdf5(
+        self._corr_processor().start_corr_hdf5(
             base_dir=base_dir,
             base_filename=base_filename,
             capture_duration=capture_duration,
@@ -223,7 +270,7 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
             frame0_irigb_time=frame0_irigb_time,
             software_integration_period=software_integration_period,
             )
-        corr = self.receiver.processors["corr"]
+        corr = self._corr_processor()
         return (
             f"started correlator hdf5 writing to disk with "
             f"firmware_integ_period={corr.firmware_integ_period}."
@@ -231,7 +278,7 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
 
     @endpoint('stop-corr-hdf5')
     async def stop_corr_hdf5(self):
-        self.receiver.processors["corr"].stop_corr_hdf5()
+        self._corr_processor().stop_corr_hdf5()
         return "stopped correlator hdf5 writing to disk."
 
     @endpoint('get-rms')
