@@ -17,6 +17,82 @@ from ..mmi import MMI, BitField, CONTROL, STATUS
 from pychfpga.common.state import State
 
 
+# Floating point gain format: 5-bit exponent in the upper bits, 11-bit mantissa in the lower bits, plus
+# a common 5-bit shift per gain bank.
+FLOAT_GAIN_MANTISSA_BITS = 11
+FLOAT_GAIN_MAX_EXPONENT = 31
+FLOAT_GAIN_MAX_COMMON_SHIFT = 31
+
+
+class GainSwitchError(RuntimeError):
+    """A gain switch failed once arming had started: channels may be armed or may use different gains."""
+
+
+def quantize_theoretical_gains(gains, return_encoding=False):
+    """Quantize real gains to the values the SCALER stores in floating point gain mode.
+
+    This is the same computation as :meth:`SCALER.set_gain_table` (which calls this function), but it
+    does not need a board, so the gains that will actually be applied can be computed without
+    uploading them and reading them back.
+
+    A gain is stored as ``mantissa * 2**(exponent + common_shift)``, with an 11-bit mantissa, a 5-bit
+    exponent for each bin and a 5-bit common shift shared by all the bins of a channel. The mantissa
+    is truncated, not rounded. Quantizing already quantized gains returns them unchanged.
+
+    Parameters:
+
+        gains (array-like): real gains in natural bin order, with frequency on the last axis. Each
+            channel (i.e. each vector along the last axis) is quantized independently.
+
+        return_encoding (bool): If True, also return the encoded fields.
+
+    Returns:
+
+        ndarray of float64 with the same shape as ``gains``: the quantized gains, including the
+        exponent and common shift. If ``return_encoding`` is True, a tuple ``(actual_gains,
+        mantissa, exponent, common_shift)``, where ``common_shift`` has the shape of ``gains``
+        without the last axis.
+
+    Raises:
+
+        ValueError: if a gain is complex, not finite, negative, or too large to be represented.
+    """
+    gains = np.asarray(gains)
+    if gains.ndim == 0 or gains.size == 0:
+        raise ValueError('Gains must be a non-empty array with frequency bins on the last axis')
+    if np.iscomplexobj(gains):
+        if np.any(gains.imag != 0):
+            raise ValueError('Floating point gains must be real')
+        gains = gains.real
+    gains = gains.astype(np.float64)  # always a copy
+    if not np.all(np.isfinite(gains)):
+        raise ValueError(f'{int(np.sum(~np.isfinite(gains)))} gains are NaN or infinite')
+    if np.any(gains < 0):
+        raise ValueError(f'{int(np.sum(gains < 0))} gains are negative')
+
+    # Exponent needed to make the mantissa fill 11 bits. Zero gains use a zero exponent.
+    exponent = np.zeros(gains.shape, dtype=np.int32)
+    nonzero = gains > 0
+    exponent[nonzero] = (np.floor(np.log2(gains[nonzero])) - (FLOAT_GAIN_MANTISSA_BITS - 1)).astype(np.int32)
+    exponent = exponent.clip(0, 63)
+    common_shift = exponent.min(axis=-1, keepdims=True).clip(0, FLOAT_GAIN_MAX_COMMON_SHIFT)
+    exponent = exponent - common_shift
+
+    scale = 2.0 ** (exponent + common_shift)
+    mantissa = gains / scale
+    if np.any(mantissa >= 2 ** FLOAT_GAIN_MANTISSA_BITS):
+        raise ValueError(f'Floating point gain mantissa exceeds 2**{FLOAT_GAIN_MANTISSA_BITS}')
+    if np.any(exponent > FLOAT_GAIN_MAX_EXPONENT):
+        raise ValueError(f'Floating point gain exponent of {exponent.max()} exceeds {FLOAT_GAIN_MAX_EXPONENT} '
+                         f'even after removal of the common exponent. The gains of a channel span too wide a range.')
+    mantissa = mantissa.astype(np.int32)
+    actual_gains = mantissa * scale
+
+    if return_encoding:
+        return actual_gains, mantissa, exponent, common_shift[..., 0]
+    return actual_gains
+
+
 class SCALER(MMI):
     """ Implements interface to the SCALER module within a procecessor pipeline"""
 
@@ -87,6 +163,13 @@ class SCALER(MMI):
     ROUNDING_MODE_ROUND            = 0b01
     ROUNDING_MODE_CONVERGENT_ROUND = 0b10
 
+    # The firmware changes bank at the *end* of the frame whose number matches
+    # GAIN_BANK_SWITCH_FRAME_NUMBER, so the new gains are first applied to the frame after it. This
+    # is the only place where that is compensated: everywhere else in the software, a switch frame
+    # number is the number of the first frame processed with the new gains.
+    GAIN_SWITCH_FRAME_OFFSET = -1
+    GAIN_SWITCH_FRAME_MASK = 0xFFFFFFFF  # the switch register and the SCALER frame counter are 32 bits
+
     # Define Status registers
 
     def __init__(self, *, router, router_port, instance_number, config):
@@ -112,6 +195,7 @@ class SCALER(MMI):
         self.set_shift_left(0, 31)
         self.set_shift_left(1, 31)
         self.set_offset_binary_encoding(1)
+        self.SYNCHRONIZE_GAIN_BANK = 0  # drop any switch left armed by a previous session
         self.set_gain_table(1)
         self.SATURATE_ON_MINUS_7 = 1
         self.STATS_CAPTURE = 1
@@ -310,7 +394,7 @@ class SCALER(MMI):
         else:
             self.SHIFT_LEFT_BANK1 = value
 
-    def set_gain_table(self, gain_list, bank=0, gain_timestamp=None, log_gain=None):
+    def set_gain_table(self, gain_list, bank=0, gain_timestamp=None, log_gain=None, activate=True):
         """
         Sets the scaler's digital gain table for the specified bank.
 
@@ -333,8 +417,8 @@ class SCALER(MMI):
                 - if `gain_list` is `None`, no gains are set.
 
             bank (int): The bank in which the gains and left-shift are written (0 or 1).
-                Sets ``READ_COEFF_BANK`` to this bank (the target bank, which becomes
-                active on the next frame TLAST if synchronized switching is off).
+                If ``activate`` is True, also sets ``READ_COEFF_BANK`` to this bank (the target
+                bank, which becomes active on the next frame TLAST if synchronized switching is off).
 
             gain_timestamp: unix timestamp when the gains were calculated. If not provided, defaults
                 to current time.
@@ -342,6 +426,9 @@ class SCALER(MMI):
             log_gain (int): binary left shift to apply after the linear gain has been applied.
                 Stored in this bank's left-shift register via ``set_shift_left``. The datapath
                 uses it when this bank is active. See above for when log_gain is interpreted. 
+
+            activate (bool): If True (default), make ``bank`` the target bank once it is written. Use
+                False to prepare the inactive bank without switching to it.
 
         Returns:
             actual_gains (np.array): the gains that were actually set, after quantization and normalization, in natural bin order. 
@@ -353,6 +440,9 @@ class SCALER(MMI):
 
         if gain_list is None:
             return
+
+        if bank not in (0, 1):
+            raise ValueError(f'bank must be 0 or 1, got {bank!r}')
 
         total_bins = self.fpga.NUMBER_OF_FREQUENCY_BINS
         use_complex_gains = self.USE_COMPLEX_GAINS
@@ -397,22 +487,11 @@ class SCALER(MMI):
                 raise ValueError(f'Either a scalar gain or a {total_bins} element gain vector must be provided')
 
             if log_gain is None or log_gain < 0: # use floating point gains
+                # Validate before writing anything to the FPGA
+                actual_gains, mantissa, exponent, common_shift = quantize_theoretical_gains(gains, return_encoding=True)
                 self.USE_FLOAT_GAINS = 1
-                glog = (np.floor(np.log2(gains))-10).astype(np.int32).clip(0,63)  #
-                glog_common = int(min(glog).clip(0, 31))
-                self.set_shift_left(bank, glog_common)
-                glog -= glog_common
-                gains /= 2.0**(glog + glog_common)
-                if any(gains < 0) or any(gains >= 2**11):
-                    raise ValueError('Floating point gain mantissa exceeds 2**11')
-                if any(glog < 0) or any(glog >31):
-                    raise ValueError(f'Floating point gain exponent of {max(glog)} exceeds 31 even after removal of the common exponent of {glog_common}')
-
-                glin = gains.astype(np.int16)
-                glog = np.int16(glog)
-                gain_words = (glog.astype(np.uint16) << 11) | glin
-                actual_gains = 2**(glog + glog_common) * gains  # includes auto-computed log gain
-                
+                self.set_shift_left(bank, int(common_shift))
+                gain_words = (exponent.astype(np.uint16) << FLOAT_GAIN_MANTISSA_BITS) | mantissa.astype(np.uint16)
 
             else: # use linear + log gains
                 self.USE_FLOAT_GAINS = 0
@@ -437,9 +516,116 @@ class SCALER(MMI):
             self.set_page(page + bank*n_pages)
             self.write_ram(0, gain_string[512 * page: 512 * (page + 1)])
 
-        self.READ_COEFF_BANK = bank
+        if activate:
+            self.READ_COEFF_BANK = bank
 
         return actual_gains
+
+    ###################################
+    # Gain bank switching
+    ###################################
+
+    def get_gain_bank_status(self):
+        """Return the state of the gain bank switching logic.
+
+        Returns:
+
+            dict:
+
+                - ``current`` (int): bank in use
+                - ``target`` (int): bank that is wanted
+                - ``synchronized`` (bool): True if the target bank is applied only at the target frame
+                - ``armed`` (bool): True if a synchronized switch is waiting for its target frame
+                - ``switch_frame`` (int): low 32 bits of the first frame to be processed with the
+                  target bank. Meaningful only if ``synchronized`` is True.
+        """
+        current = int(self.CURRENT_GAIN_BANK)
+        target = int(self.READ_COEFF_BANK)
+        synchronized = bool(self.SYNCHRONIZE_GAIN_BANK)
+        register = int(self.GAIN_BANK_SWITCH_FRAME_NUMBER)
+        return dict(
+            current=current,
+            target=target,
+            synchronized=synchronized,
+            armed=synchronized and current != target,
+            switch_frame=(register - self.GAIN_SWITCH_FRAME_OFFSET) & self.GAIN_SWITCH_FRAME_MASK)
+
+    def switch_gain_bank_now(self, bank):
+        """Use ``bank`` from the end of the current frame."""
+        if bank not in (0, 1):
+            raise ValueError(f'bank must be 0 or 1, got {bank!r}')
+        if self.get_gain_bank_status()['armed']:
+            raise RuntimeError(f'{self!r}: a synchronized gain switch is pending. Cancel it before switching gains.')
+        self.SYNCHRONIZE_GAIN_BANK = 0
+        self.READ_COEFF_BANK = bank
+
+    def arm_gain_switch(self, bank, frame):
+        """Arm a synchronized switch to ``bank``.
+
+        The registers are written in an order that never lets a previous target frame number trigger
+        the switch: the target bank, which is what makes a switch possible, is written last.
+
+        Parameters:
+
+            bank (int): bank to switch to. Must not be the bank in use.
+
+            frame (int): number of the first frame that will use ``bank``. Only the low 32 bits are
+                used by the hardware, so the caller must make sure that it is less than 2**32 frames away.
+        """
+        if bank not in (0, 1):
+            raise ValueError(f'bank must be 0 or 1, got {bank!r}')
+        if isinstance(frame, bool) or not isinstance(frame, (int, np.integer)) or frame < 1:
+            raise ValueError(f'The switch frame number must be a positive integer, got {frame!r}')
+        st = self.get_gain_bank_status()
+        if st['armed']:
+            raise RuntimeError(f'{self!r}: a synchronized gain switch is already pending')
+        if st['current'] != st['target']:
+            raise RuntimeError(f'{self!r}: the gain bank in use ({st["current"]}) is not the target bank '
+                               f'({st["target"]}). Are frames flowing?')
+        if st['current'] == bank:
+            raise RuntimeError(f'{self!r}: gain bank {bank} is already in use')
+        register = (int(frame) + self.GAIN_SWITCH_FRAME_OFFSET) & self.GAIN_SWITCH_FRAME_MASK
+        self.SYNCHRONIZE_GAIN_BANK = 1
+        self.GAIN_BANK_SWITCH_FRAME_NUMBER = register
+        self.READ_COEFF_BANK = bank
+        if (int(self.GAIN_BANK_SWITCH_FRAME_NUMBER) != register or int(self.READ_COEFF_BANK) != bank
+                or not self.SYNCHRONIZE_GAIN_BANK):
+            raise RuntimeError(f'{self!r}: the gain switch registers do not read back as written')
+
+    def cancel_gain_switch(self):
+        """Cancel a pending synchronized switch, keeping the bank in use.
+
+        The target bank is restored before synchronization is turned off, as the reverse order would
+        activate the pending bank. Does nothing harmful if no switch is pending. If the switch already
+        happened when this is called, the new bank is kept without error: the caller must check the
+        bank in use.
+
+        Raises:
+
+            RuntimeError: if the switch happened while it was being cancelled. The SCALER is then left
+                unarmed on the new bank.
+        """
+        before = int(self.CURRENT_GAIN_BANK)
+        self.READ_COEFF_BANK = before
+        after = int(self.CURRENT_GAIN_BANK)
+        if after != before:
+            # Switched between the two accesses above. Stay on the bank in use. Nothing can change
+            # it any more once the target is the bank in use.
+            self.READ_COEFF_BANK = after
+        self.SYNCHRONIZE_GAIN_BANK = 0
+        if after != before:
+            raise RuntimeError(f'{self!r}: the gain bank switched to {after} while the switch was being cancelled')
+
+    def finish_gain_switch(self):
+        """Turn off synchronization after a completed switch.
+
+        Otherwise the next SYNC, which resets the bank in use to 0, would revert a switch to bank 1.
+        """
+        st = self.get_gain_bank_status()
+        if st['current'] != st['target']:
+            raise RuntimeError(f'{self!r}: the gain switch is not complete (bank in use is {st["current"]}, '
+                               f'target is {st["target"]})')
+        self.SYNCHRONIZE_GAIN_BANK = 0
 
     def get_gain_table(self, bank=0, use_cache=False):
         """Gets the scaler's complex gain table for the specified bank.
