@@ -1822,7 +1822,8 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 & ~(1 << 29))
             self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 | (1 << 29))
 
-        await asyncio.to_thread(_mmi)
+        async with self.mmi_lock():
+            await asyncio.to_thread(_mmi)
         self._current_irigb_source_sel_pol = sel
 
         # If an user SMA is used, configure it as an input
@@ -1837,7 +1838,8 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             w2 = self.fpga_core_reg_read(self._IRIGB_TARGET0_ADDR)
             return w1, w2
 
-        w1, w2 = await asyncio.to_thread(_mmi)
+        async with self.mmi_lock():
+            w1, w2 = await asyncio.to_thread(_mmi)
 
         source = ((w1 >> 30) & 0b011) | (((w2 >> 31) & 0b001) << 2)
 
@@ -1857,6 +1859,20 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                 break
         await self.set_irigb_source_async(valid_source if set_source else old_source)
         return valid_source
+
+    def mmi_lock(self):
+        """Return the asyncio lock that serializes accesses to the command link of this board.
+
+        Blocking register accesses made from a worker thread (``asyncio.to_thread``), and long
+        sequences of blocking accesses made from the event loop, must hold this lock
+        (``async with self.mmi_lock():``) so they do not interleave on the same socket. The lock is
+        not reentrant.
+        """
+        lock = getattr(getattr(self.mb, 'tcpipe', None), '_sock_lock', None)
+        if lock is None:
+            # Platforms that do not use TCPipe
+            lock = self.__dict__.setdefault('_local_mmi_lock', asyncio.Lock())
+        return lock
 
     def _program_irigb_trigger_sync(self, y, d, h, m, s, ss):
         """Program the IRIG compare target in one blocking burst."""
@@ -1882,8 +1898,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         """Read IRIG time; retry sleeps on the event loop, not in a worker."""
         t0 = time.time()
         while True:
-            ts = await asyncio.to_thread(
-                self._decode_irigb_time, trig, True, False)
+            async with self.mmi_lock():
+                ts = await asyncio.to_thread(
+                    self._decode_irigb_time, trig, True, False)
             if ts is not None:
                 hms_valid = not (ts.h > 23 or ts.m > 59 or ts.s > 60)
                 day_valid = not (ts.d < 1 or ts.d > 366)
@@ -2229,8 +2246,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         If `datetime_` and 'delay' are None, the trigger time is set 3 seconds
         after the current time (as returned by the board).
         """
-        return await asyncio.to_thread(
-            self._set_irigb_trigger_time_sync, datetime_, delay)
+        async with self.mmi_lock():
+            return await asyncio.to_thread(
+                self._set_irigb_trigger_time_sync, datetime_, delay)
 
     def _is_irigb_before_trigger_time_sync(self):
         t1 = self.fpga_core_reg_read(self._IRIGB_TARGET1_ADDR)
@@ -2239,7 +2257,8 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
     async def is_irigb_before_trigger_time_async(self):
         """ Is true if the current IRIGB is before the target trigger time that was previously set-up.
         """
-        return await asyncio.to_thread(self._is_irigb_before_trigger_time_sync)
+        async with self.mmi_lock():
+            return await asyncio.to_thread(self._is_irigb_before_trigger_time_sync)
 
     async def capture_frame_time_async(self, trig=True, format='nano', timeout=5):
         """ Captures the IRIG-B of the first sample of the next frame coming
@@ -2277,7 +2296,8 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             event_number += self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR2) << 32
             return event_number
 
-        event_number = await asyncio.to_thread(_mmi)
+        async with self.mmi_lock():
+            event_number = await asyncio.to_thread(_mmi)
 
         ts = await self._get_irigb_time_async(trig=0)  # The event trigger will automatically trig IRIGB
         captured_time = ts.astype(format)
@@ -2299,7 +2319,47 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                         'of the ADC data acquisition module?')
             return self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR)
 
-        return await asyncio.to_thread(_mmi)
+        async with self.mmi_lock():
+            return await asyncio.to_thread(_mmi)
+
+    async def get_frame_number48_async(self, timeout=1):
+        """Return the full 48-bit number of the next frame coming out of the ADC data acquisition module.
+
+        Unlike :meth:`capture_frame_time_async`, no IRIG-B time is needed. The counter counts frames
+        *before* the PFB/FFT, so it is ahead of the SCALER by the latency of the FFT (about 5 frames on
+        CHORD). The frame numbers themselves are the same on both sides of the FFT.
+
+        The register accesses run directly on the event loop, not in a worker thread
+        (``asyncio.to_thread``). Blocking calls made on the event loop by other code (e.g. fpga_master's
+        metrics) do not take :meth:`mmi_lock`, and TCPipe's blocking RPCs have no lock of their own, so a
+        worker thread here could interleave its requests with theirs on the same socket. The board then
+        replies "BSB batch RPC failed (protocol/parse error on board)". Running on the event loop, nothing
+        else can run between these accesses. The cost is that the event loop is blocked for the call: about
+        6 register accesses (a few ms) normally; up to `timeout` if no frame comes out of the ADC data
+        acquisition module, or up to the TCPipe socket timeout if the board does not answer. The value
+        returned and the time the read takes are the same as with a worker thread.
+
+        This is meant for single-board reads (the gain switching reads board 0 only: all boards share
+        frame numbers after an IRIG-B or trigger sync). Called on all the boards of an array it runs one
+        board after another.
+        """
+        def _mmi():
+            w2 = self.fpga_core_reg_read(self._IRIGB_SAMPLE2_ADDR)
+            self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 & ~(1 << 28))
+            self.fpga_core_reg_write(self._IRIGB_SAMPLE2_ADDR, w2 | (1 << 28))
+            t0 = time.time()
+            while not self.fpga_core_reg_read(self._IRIGB_TARGET1_ADDR) & (1 << 30):
+                if time.time() - t0 > timeout:
+                    raise RuntimeError(
+                        'Timeout while waiting for a Frame. Is data flowing out '
+                        'of the ADC data acquisition module?')
+            return (self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR)
+                    + (self.fpga_core_reg_read(self._IRIGB_EVENT_CTR_ADDR2) << 32))
+
+        # Wait for other users of the board's command link (worker threads, async RPCs), then run the
+        # accesses on the event loop so that nothing can interleave with them (see the docstring).
+        async with self.mmi_lock():
+            return _mmi()
 
     async def capture_refclk_time_async(self, trig=True, format='nano'):
         """ Measures the time at which the next 10MHz reference clock rising
@@ -2741,7 +2801,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             self.set_zero_on_sat(zero_on_sat=zero_on_sat, channels=channels)
 
         if gains is not None:
-            self.set_gains(gain=gains, postscaler=postscaler, channels=channels)
+            self.set_gains(gain=gains, postscaler=postscaler, channels=channels, when='now')
 
         if offset_binary_encoding is not None:
             self.set_offset_binary_encoding(offset=offset_binary_encoding, channels=channels)
@@ -4549,8 +4609,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             channels (list of int): channels to which the gain is applied. If 'channels' is None, it
                 is applied to the default (active) channels (see set_default_channels()).
 
-            bank (int): The memory bank to which the gains should be applied (0 or 1) Once written,
-                the bank is made active. If ``bank`` is None, the currently inactive bank is used.
+            bank (int): The memory bank to which the gains should be applied (0 or 1). If ``bank``
+                is None or negative, the bank that is not in use is written. Writing a bank does not make
+                it active: use ``when``.
 
             when (int): Specifies when the specified gains shall become active. If `when` is 'now', the
                 gains are written immediately on the target bank and the bank is made active on the
@@ -4596,6 +4657,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         #         raise chFPGAException('Invalid postscaler value');
 
         #         if postscaler is not None
+
+        if bank is None or bank < 0:
+            bank = self._get_common_gain_bank() ^ 1
 
         if channels is None:
             channels = self.default_channels
@@ -4654,13 +4718,11 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
             # Process each channel
             for ch in channel_list:
+                if ch not in self.chan.keys():
+                    raise ValueError(f'{self!r}: Cannot set the gains of channel {int(ch)}: that channel is not available')
+
                 # Ignore channels not in the `channels` parameters
                 if ch not in channels:
-                    continue
-
-                # Warn and skip if a channel does not exist
-                if ch not in self.chan.keys():
-                    self.logger.warning(f'{self!r}: Gains on channel {int(ch)} are not set because that channel is not available')
                     continue
 
                 if use_fixed_gain:
@@ -4668,7 +4730,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                 
                 self.logger.debug(f'Slot {self.slot}, channel {ch}: Glin = {Glin}, Glog = {Glog}')
 
-                self.chan[ch].SCALER.set_gain_table(Glin, bank=bank, gain_timestamp=timestamp_value, log_gain=Glog)
+                self.chan[ch].SCALER.set_gain_table(Glin, bank=bank, gain_timestamp=timestamp_value, log_gain=Glog, activate=False)
                 configured_channels.add(ch)
 
         self.logger.debug(f"{self!r}: Setting scaler gains for channel {', '.join(str(i) for i in configured_channels)}")
@@ -4676,11 +4738,50 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         if when is not None:
             self.switch_gains(bank=bank, when=when)
 
+    def _get_common_gain_bank(self):
+        """Return the gain bank in use on every channelizer. Raises if they differ."""
+        banks = {int(chan.SCALER.CURRENT_GAIN_BANK) for chan in self.chan.values()}
+        if len(banks) != 1:
+            raise RuntimeError(f'{self!r}: the channelizers do not all use the same gain bank')
+        return banks.pop()
+
     def get_next_gain_bank(self):
         """
-        Return the gain bank that will be used on the next automatic bank switch.
+        Return the gain bank that is not in use, for each channelizer.
+
+        This is based on the bank actually in use, not on the target bank, which can be the pending
+        bank of a switch that did not happen yet.
         """
-        return [chan.SCALER.READ_COEFF_BANK ^ 1 for chan in self.chan.values()]
+        return [int(chan.SCALER.CURRENT_GAIN_BANK) ^ 1 for chan in self.chan.values()]
+
+    def get_gain_bank_status(self):
+        """Return the gain bank switching state of every channelizer.
+
+        Returns:
+
+            dict: ``{channel_number: status}``, where ``status`` is described in
+                :meth:`SCALER.get_gain_bank_status`.
+        """
+        return {chan.chan_number: chan.SCALER.get_gain_bank_status() for chan in self.get_channelizers()}
+
+    def cancel_gain_switch(self):
+        """Cancel a pending gain switch on every channelizer.
+
+        All channelizers are attempted. Raises RuntimeError listing those that switched meanwhile.
+        """
+        errors = []
+        for chan in self.get_channelizers():
+            try:
+                chan.SCALER.cancel_gain_switch()
+            except Exception as e:
+                errors.append(f'channel {chan.chan_number}: {e}')
+        if errors:
+            raise RuntimeError(f'{self!r}: ' + '; '.join(errors))
+
+    def finish_gain_switch(self):
+        """Turn off synchronization on every channelizer after a completed switch."""
+        for chan in self.get_channelizers():
+            chan.SCALER.finish_gain_switch()
 
     def get_gains(self, bank=0, use_cache=True):
         """
@@ -4748,25 +4849,25 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             when ('now', None or int):
                 if `when` is 'now' (default), the switch is done immediately.
                 If `when` is None, no switch is done.
-                if 'when' is an integer, the switch will be done at the frame numbers specified by `when`.
+                if 'when' is a positive integer, it is the number of the first frame that will use
+                `bank`. Only the low 32 bits are used by the hardware, so it must be less than
+                2**32 frames in the future. This method does not check that; see
+                `schedule_gains_async()`.
         """
 
         if when is None:
             return
+        if when != 'now' and (isinstance(when, bool) or not isinstance(when, (int, np.integer)) or when < 1):
+            raise ValueError(f"when must be 'now', None or a positive frame number, got {when!r}")
+
+        if bank is None or bank < 0:
+            bank = self._get_common_gain_bank() ^ 1
 
         for chan in self.chan.values():
-            if bank is None or bank < 0:
-                next_bank = chan.SCALER.READ_COEFF_BANK ^ 1
-            else:
-                next_bank = bank
-
             if when == 'now':
-                chan.SCALER.SYNCHRONIZE_GAIN_BANK = False
-                chan.SCALER.READ_COEFF_BANK = next_bank
+                chan.SCALER.switch_gain_bank_now(bank)
             else:
-                chan.SCALER.SYNCHRONIZE_GAIN_BANK = True
-                chan.SCALER.READ_COEFF_BANK = next_bank
-                chan.SCALER.GAIN_BANK_SWITCH_FRAME_NUMBER = when
+                chan.SCALER.arm_gain_switch(bank, when)
 
     def reset_fft_overflow_count(self):
         """ Reset the FFT overflow counter in all channelizers.
