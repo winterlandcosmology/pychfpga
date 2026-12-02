@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from pychfpga import fpga_master as fm
-from pychfpga.digital_gain import DigitalGainArchive
+from pychfpga.digital_gain import DigitalGainArchive, EmptyGainArchiveError
 from pychfpga.common.ccoll import Ccoll
 from pychfpga.fpga_firmware.chfpga.chfpga import chFPGA
 from pychfpga.fpga_firmware.chfpga.chfpga_array_methods import chFPGAArrayMethods
@@ -570,9 +570,15 @@ def test_first_update_of_last_file(archive, tmp_path, hw):
     single = make_archive(tmp_path / 'single', {'a': hw.gains, 'b': hw.gains}, {}, max_num=1)
     assert single.first_update_of_last_file() == single.last_update_id == 'b'
     single.close_all()
+    # An empty archive raises a clear error (fpga_master then refuses to start rather than run with
+    # default gains). It is still a KeyError, for code that catches a missing update.
     empty = make_archive(tmp_path / 'empty', {}, {})
-    with pytest.raises(KeyError):
-        empty.first_update_of_last_file()
+    assert not empty  # falsy: fpga_master must not test the archive's truth value before asking
+    for get in (empty.first_update_of_last_file, empty.resolve_update_id):
+        with pytest.raises(EmptyGainArchiveError, match='There are no digital gains in the archive') as e:
+            get()
+        assert isinstance(e.value, KeyError)
+        assert str(tmp_path / 'empty') in str(e.value) and not str(e.value).startswith("'")
     empty.close_all()
 
 
