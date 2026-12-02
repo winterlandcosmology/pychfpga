@@ -384,7 +384,7 @@ is given as a method of `FPGAMaster` in `pychfpga/fpga_master.py`, unless stated
 
 | Key | If missing | Meaning | Used in |
 |---|---|---|---|
-| `fpga.initial_gain_update_id` | first set of the most recent archive file | Set loaded at startup. Without it, the first set of the newest file: the reference of a dynamic gains archive (written first), or the only set of an older archive. Ignored if `load_initial_gains` is false | `start()` |
+| `fpga.initial_gain_update_id` | first set of the most recent archive file | Set loaded at startup. Without it, the first set of the newest file: the reference of a dynamic gains archive (written first), or the only set of an older archive. If the archive is empty, `start()` fails (`EmptyGainArchiveError`) rather than run with default gains. Ignored if `load_initial_gains` is false | `start()` |
 | `fpga.gain_switch_min_lead` | 30 | Seconds. Smallest allowed time between a request and the switch. Must be longer than writing (and reading back) the gains of the whole array, plus the 5 s arming margin. Measure with `dynamic_gains_hw_tests.py timing`. Read at every request | `schedule_gains()` |
 | `fpga.gain_switch_max_lead` | 3600 | Seconds. Largest allowed time. Cannot exceed 2^31 frames (3.05 h on CHORD). Read at every request | `schedule_gains()` |
 | `fpga.load_initial_gains` | *required* | Load gains from the archive at startup, in bank 0 | `start()` |
@@ -561,6 +561,8 @@ the boards switch at the same time also needs an IRIG-B sync (the notebook uses 
 - **Startup set:** without `fpga.initial_gain_update_id`, `fpga_master` loads the first set of the most recent archive file, which is the
   reference if it was written first. Setting the id explicitly to the reference is safer: a newer file written later would otherwise be
   picked up at the next restart. It is not set in `pathfinder_config.yaml` yet (a comment there describes this).
+  If there is no id and the archive is empty (or none of its files match this system's frequency and input axes), `start()`
+  fails with `EmptyGainArchiveError` instead of leaving the boards on default gains.
 - **Sync:** the production config must use an IRIG-B sync (`sync_method: 'irig-b'`), or the boards do not switch on the same frame.
 - **Lead:** check `fpga.gain_switch_min_lead` against the time to write the gains of the whole array (`dynamic_gains_hw_tests.py timing`),
   especially with more boards, or with `read_back` (the default) on.
