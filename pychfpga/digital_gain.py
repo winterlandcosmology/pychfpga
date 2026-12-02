@@ -14,6 +14,17 @@ __version__ = '0.5'
 __archive_version__ = '3.2.0'
 
 
+class EmptyGainArchiveError(KeyError):
+    """Raised when gains are requested from a digital gain archive that holds no updates.
+
+    A subclass of KeyError, so code that catches a missing update also catches this.
+    """
+
+    def __str__(self):
+        # KeyError quotes its message; show it as written
+        return str(self.args[0]) if self.args else ''
+
+
 class DigitalGainArchive(Hdf5Archive):
     """Interface to an Hdf5Archive containing digital gains.
     """
@@ -96,6 +107,7 @@ class DigitalGainArchive(Hdf5Archive):
         # Set parameters that specify output file format
         self.output_dir = output_dir or '.'
         self.output_suffix = output_suffix
+        self.instrument_name = instrument_name
         self.log.info(f'{self!r}: Digital gain output directory is {self.output_dir}')
 
         # Search for previous files
@@ -333,7 +345,7 @@ class DigitalGainArchive(Hdf5Archive):
         if update_id is None:
             uid = self.last_update_id
             if uid is None:
-                raise KeyError('The digital gain archive is empty')
+                raise self._empty_archive_error()
             return uid
         try:
             _, uid, _ = self.lookup[update_id]
@@ -357,6 +369,15 @@ class DigitalGainArchive(Hdf5Archive):
         return [dict(update_id=uid, update_time=float(timestamp), filename=self.get_filename(uid))
                 for _, _, uid, timestamp in self.lookup.get_summary()]
 
+    def _empty_archive_error(self):
+        """Return the error raised when gains are requested from an empty archive."""
+        return EmptyGainArchiveError(
+            f'There are no digital gains in the archive: no compatible gain files were found in '
+            f'{os.path.abspath(self.output_dir)!r} (pattern *{self.instrument_name}_{self.output_suffix}/*.h5). Files whose '
+            f'frequency and input axes do not match this system are ignored. Check gain_hdf5.output_dir '
+            f'in the config, or compute and archive gains first. Refusing to continue rather than run '
+            f'with default gains.')
+
     def first_update_of_last_file(self):
         """Return the first update_id of the archive file that contains the most recent update.
 
@@ -366,12 +387,12 @@ class DigitalGainArchive(Hdf5Archive):
 
         Raises
         ------
-        KeyError
-            If the archive is empty.
+        EmptyGainArchiveError
+            If the archive is empty (a subclass of KeyError).
         """
         updates = self.list_updates()
         if not updates:
-            raise KeyError('The digital gain archive is empty')
+            raise self._empty_archive_error()
         last_file = updates[-1]['filename']
         return next(u['update_id'] for u in updates if u['filename'] == last_file)
 
