@@ -87,16 +87,22 @@ class RawAcqAsyncRESTClient(AsyncRESTClient):
         data = await self.get('get-packets')
         return data
 
-    async def start_fft_rms(self, stream_ids=[], target_gain_bank=0, number_of_frames=100):
+    async def start_fft(self, stream_ids=[], target_gain_bank=0, number_of_frames=100):
         await self.post(
-            'start-fft-rms',
+            'start-fft',
             stream_ids=stream_ids,
             target_gain_bank=target_gain_bank,
             number_of_frames=number_of_frames)
 
-    async def get_fft_rms(self):
-        ix, rms = await self.get('get-fft-rms')
-        return (ix, rms)
+    async def get_fft(self, quantity):
+        """Return ``{'stream_ids': [...], 'rms'/'mean_mag': [[...], ...]}`` for the channels that are done.
+
+        ``quantity`` is ``'rms'``, ``'mean_mag'`` or ``'both'``. One-shot; see the server's ``get-fft``.
+        """
+        return await self.post('get-fft', quantity=quantity)
+
+    async def get_fft_status(self):
+        return await self.get('get-fft-status')
 
     async def start_raw_hdf5(self,
                              base_dir=None,
