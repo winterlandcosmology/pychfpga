@@ -122,8 +122,8 @@ async def run(args):
             "target_gain_bank": 0,
             "number_of_frames": args.number_of_frames,
         }
-        print(f"POST /start-fft-rms  n_frames={args.number_of_frames}  stream_ids={stream_ids}")
-        async with session.post(f"{base_url}/start-fft-rms", json=rms_body) as resp:
+        print(f"POST /start-fft  n_frames={args.number_of_frames}  stream_ids={stream_ids}")
+        async with session.post(f"{base_url}/start-fft", json=rms_body) as resp:
             text = await resp.text()
             print(f"  -> {resp.status}: {text[:200]}")
 
@@ -132,13 +132,13 @@ async def run(args):
         last_rows = None
         while time.time() < t_end:
             await asyncio.sleep(2.0)
-            async with session.get(f"{base_url}/get-fft-rms-status") as resp:
+            async with session.get(f"{base_url}/get-fft-status") as resp:
                 if resp.status != 200:
-                    print(f"  get-fft-rms-status -> {resp.status}")
+                    print(f"  get-fft-status -> {resp.status}")
                     continue
                 body = await resp.json()
                 if isinstance(body, dict) and body.get("error"):
-                    print(f"  get-fft-rms-status error: {body['error'][:120]}")
+                    print(f"  get-fft-status error: {body['error'][:120]}")
                     continue
                 if isinstance(body, dict) and "channels" in body:
                     diag = body.get("diagnostics") or {}
@@ -163,9 +163,13 @@ async def run(args):
                     print("  (no active FFT RMS channels yet)")
                 last_rows = rows
 
-            async with session.get(f"{base_url}/get-fft-rms") as resp:
+            async with session.post(f"{base_url}/get-fft", json={"quantity": "rms"}) as resp:
                 if resp.status == 200:
-                    sids, rms = await resp.json()
+                    body = await resp.json()
+                    if 'error' in body:
+                        print(f"  get-fft error: {body['error'][:120]}")
+                        break
+                    sids, rms = body['stream_ids'], body['rms']
                     if sids:
                         print(f"  COMPLETE: got FFT RMS for stream_ids={sids} ({len(sids)} channels)")
                         for sid, vec in zip(sids, rms):
