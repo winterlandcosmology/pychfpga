@@ -181,6 +181,7 @@ class FFTDataProcessor:
                 n_frames=self.fft_n_frames.copy(),
                 average=self.fft_rms_average.copy(),
                 power_sum=self.fft_power_sum.copy(),
+                mag_sum=self.fft_mag_sum.copy(),
             )
         self._fft_n_bins = int(n_bins)
         self.fft_rms_started = np.zeros(nchan, dtype=bool)
@@ -188,10 +189,13 @@ class FFTDataProcessor:
         self.fft_target_bank = np.zeros(nchan, dtype=np.int8)
         # Running sum of re^2+im^2 per bin (float32 for bandwidth / CPU efficiency)
         self.fft_power_sum = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
+        # Running sum of |x| per bin, accumulated only while an acquisition is in progress
+        self.fft_mag_sum = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
         self.fft_power_current = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
         self.fft_n_frames = np.zeros(nchan, dtype=np.int32)
         self.fft_rms_average = np.zeros(nchan, dtype=np.int32) + 100
         self.fft_rms = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
+        self.fft_mean_mag = np.zeros((nchan, self._fft_n_bins), dtype=np.float32)
         self.fft_overflow = np.zeros((nchan, self._fft_n_bins), dtype=np.int32)
         self.fft_metrics_updated = np.zeros(nchan, dtype=np.int8)
         if saved is not None:
@@ -203,6 +207,7 @@ class FFTDataProcessor:
             self.fft_n_frames[:n] = saved['n_frames'][:n]
             self.fft_rms_average[:n] = saved['average'][:n]
             self.fft_power_sum[:n, :use_bins] = saved['power_sum'][:n, :use_bins]
+            self.fft_mag_sum[:n, :use_bins] = saved['mag_sum'][:n, :use_bins]
 
     @staticmethod
     def _bin_power(row) -> np.ndarray:
@@ -235,6 +240,7 @@ class FFTDataProcessor:
 
         if not self.fft_rms_started[cix] or self.fft_rms_done[cix]:
             return
+        np.add(self.fft_mag_sum[cix], np.sqrt(power), out=self.fft_mag_sum[cix])
         self.fft_n_frames[cix] += 1
         n = int(self.fft_n_frames[cix])
         target = int(self.fft_rms_average[cix])
@@ -254,7 +260,9 @@ class FFTDataProcessor:
             self.fft_power_sum[cix] / self.fft_n_frames[cix],
             out=self.fft_rms[cix],
         )
+        np.divide(self.fft_mag_sum[cix], self.fft_n_frames[cix], out=self.fft_mean_mag[cix])
         self.fft_power_sum[cix] = 0
+        self.fft_mag_sum[cix] = 0
 
     def _process_fft_emitted(self, ts, data, counts, indices):
         """Update FFT RMS acquisition and metrics from one ``get_formatted_data`` emission."""
@@ -289,20 +297,25 @@ class FFTDataProcessor:
         summary = self._capture_format_summary()
         if not summary.get('fmt_is_complex'):
             raise RuntimeError(
-                f'{self!r}: FFT RMS requires complex capture_format[1] on the raw '
+                f'{self!r}: FFT integration requires complex capture_format[1] on the raw '
                 f'assembly config (got {summary}). Configure the scaler capture mode '
                 'on the FPGA (e.g. fft_2x) and push firmware config to raw_acq via '
-                'fpga_master update-config before starting FFT RMS acquisition.'
+                'fpga_master update-config before starting FFT integration.'
             )
         return summary
 
-    async def start_fft_rms_async(self, stream_ids, target_gain_bank, number_of_frames=100):
-        """Start averaged RMS acquisition for the given stream IDs and scaler bank."""
+    async def start_fft_async(self, stream_ids, target_gain_bank, number_of_frames=100):
+        """Start integrating spectra for the given stream IDs and scaler bank.
+
+        Each channel accumulates ``number_of_frames`` complete spectra (frames with missing packets are
+        skipped). When a channel is done, both its per-bin RMS, ``sqrt(mean(re^2 + im^2))``, and its
+        per-bin mean magnitude, ``mean(|x|)``, are available from :meth:`get_fft_async`.
+        """
         decoder = self._validate_fft_decoder_for_rms()
         ix = [self.sid_map[int(sid)] for sid in stream_ids if int(sid) in self.sid_map]
         if not ix:
             self.log.warning(
-                f'{self!r}: start_fft_rms ignored stream_ids {stream_ids!r} '
+                f'{self!r}: start_fft ignored stream_ids {stream_ids!r} '
                 f'(known={list(self.sid_map.keys())})')
             return
         with self.fft_lock:
@@ -310,6 +323,7 @@ class FFTDataProcessor:
             self.fft_rms_average[ix] = number_of_frames
             self.fft_n_frames[ix] = 0
             self.fft_power_sum[ix] = 0
+            self.fft_mag_sum[ix] = 0
             self.fft_overflow[ix] = 0
             self.fft_rms_done[ix] = False
             self.fft_rms_started[ix] = True
@@ -323,15 +337,41 @@ class FFTDataProcessor:
         self._diag_rows_incomplete = 0
         self._diag_max_count = 0
 
-    async def get_fft_rms_async(self, all_done=True):
-        """Return FFT RMS data products that are ready."""
+    FFT_QUANTITIES = ('rms', 'mean_mag', 'both')
+
+    async def get_fft_async(self, quantity):
+        """Return the integrated spectra of the channels that are done.
+
+        This is one-shot: the channels returned are marked as no longer started, so a second call
+        returns nothing until :meth:`start_fft_async` is called again. Ask for ``'both'`` if both
+        quantities are needed from the same acquisition.
+
+        Parameters:
+
+            quantity (str): ``'rms'`` (per-bin ``sqrt(mean(re^2 + im^2))``), ``'mean_mag'`` (per-bin
+                ``mean(|x|)``) or ``'both'``.
+
+        Returns:
+
+            dict: ``stream_ids`` (1-D int array), plus ``rms`` and/or ``mean_mag``, each of shape
+            ``(n_channels, n_bins)``, in the same order as ``stream_ids``.
+
+        Raises:
+
+            ValueError: ``quantity`` is not one of :attr:`FFT_QUANTITIES`.
+        """
+        if quantity not in self.FFT_QUANTITIES:
+            raise ValueError(f'quantity must be one of {self.FFT_QUANTITIES}, got {quantity!r}')
         with self.fft_lock:
             ix = np.logical_and(self.fft_rms_started, self.fft_rms_done)
-            sid = self.stream_id[ix]
-            rms = self.fft_rms[ix]
+            out = dict(stream_ids=self.stream_id[ix])
+            if quantity in ('rms', 'both'):
+                out['rms'] = self.fft_rms[ix]
+            if quantity in ('mean_mag', 'both'):
+                out['mean_mag'] = self.fft_mean_mag[ix]
             self.fft_rms_started[ix] = False
-        self.log.info(f'{self!r}: get_fft_rms returned FFT RMS vectors from {sid.size} channels')
-        return sid, rms
+        self.log.info(f'{self!r}: get_fft returned {quantity} spectra from {out["stream_ids"].size} channels')
+        return out
 
     def consume(self, result):
         """Update FFT RMS / metrics from a ``get_formatted_data(1)`` result.
