@@ -8,6 +8,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 
 import netifaces
 import numpy as np
@@ -87,12 +88,35 @@ class RawAcqReceiver(object):
         self.is_locked = False  # debug
         self.processors = {}
         self.data_config = State(raw=State(), corr=State())
+        self.receive_error = None  # why the receive thread stopped, if it stopped on an exception
 
     def get_raw_data_config(self):
         return self.data_config.raw
 
     def get_corr_data_config(self):
         return self.data_config.corr
+
+    def has_corr_config(self):
+        """True if the array has a firmware correlator, i.e. the corr data config is populated.
+
+        The config is ``None`` (or empty before the first ``/start``) when no board has a CORR engine,
+        e.g. with the CRS channelizer / corner-turn bitstreams. No correlator processor must exist then:
+        it would fail on the first packet and stop the receive thread.
+        """
+        corr = self.data_config.corr
+        return corr is not None and corr.get('NCHAN') is not None
+
+    def _sync_corr_processor(self):
+        """Create or remove the correlator processor to match the corr data config."""
+        corr_proc = self.processors.get("corr")
+        if self.has_corr_config():
+            if corr_proc is None:
+                self.log.info(f'{self!r}: firmware correlator config present; creating the correlator processor')
+                self.processors["corr"] = CorrDataProcessor(self, config_getter=self.get_corr_data_config)
+        elif corr_proc is not None:
+            self.log.info(f'{self!r}: no firmware correlator config; removing the correlator processor')
+            corr_proc.stop()
+            del self.processors["corr"]
 
     def update_config(self, config=None, **kwargs):
         """Apply REST data-config patches and refresh processor bindings."""
@@ -107,6 +131,8 @@ class RawAcqReceiver(object):
         if raw_proc is not None:
             raw_proc.update_config()
 
+        if self.processors:  # the receiver has been started
+            self._sync_corr_processor()
         corr_proc = self.processors.get("corr")
         if corr_proc is not None:
             corr_proc.update_config()
@@ -300,14 +326,8 @@ class RawAcqReceiver(object):
             metrics_refresh_time=metrics_refresh_time,
             adc_rms_refresh_count=adc_rms_refresh_count,
         )
-        corr_proc = CorrDataProcessor(
-            self, config_getter=self.get_corr_data_config
-        )
-
-        self.processors = {
-            "raw": raw_proc,
-            "corr": corr_proc,
-        }
+        self.processors = {"raw": raw_proc}
+        self._sync_corr_processor()  # only if the array has a firmware correlator
 
         # Determine the interface from which data will be coming from each source by pinging them
         # returns a dictionary that maps each source to an interface IP and target port
@@ -569,8 +589,23 @@ class RawAcqReceiver(object):
         self.start_time = None
 
     def start_processing_thread(self):
-        self.data_processing_thread = threading.Thread(target=self.receive_packets, daemon=True)
+        self.receive_error = None
+        self.data_processing_thread = threading.Thread(target=self._receive_thread_main, daemon=True)
         self.data_processing_thread.start()
+
+    def _receive_thread_main(self):
+        """Run the receive loop and record the exception that stops it, if any."""
+        try:
+            self.receive_packets()
+        except Exception as e:
+            self.receive_error = f'{e!r}\n{traceback.format_exc()}'
+            self.log.error(f'{self!r}: the receive thread stopped on an exception; no more data will be processed: {e!r}')
+            raise
+
+    def is_receiving(self):
+        """True if the receive thread is alive (``is_running()`` only says that the sockets are open)."""
+        thread = getattr(self, "data_processing_thread", None)
+        return thread is not None and thread.is_alive()
         # def process_thread(self):
         #     while self.started:
         #         self.process_packets()
