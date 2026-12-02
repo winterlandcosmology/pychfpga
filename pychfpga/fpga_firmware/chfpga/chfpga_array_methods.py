@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from pychfpga.common.array_methods import ArrayMethods
+from pychfpga.fpga_firmware.chfpga.f_engine.scaler import GainSwitchError, quantize_theoretical_gains
 from pychfpga.common.raw_frame_receiver import RawFrameReceiver
 from pychfpga.common.state import State
 from pychfpga.common.ucorr_frame_receiver import UCorrFrameReceiver
@@ -57,6 +58,7 @@ class chFPGAArrayMethods(ArrayMethods):
         self._sync_method = None
         self._sync_master = None
         self._max_sync_time_difference = 100
+        self._gain_switch_armed = False  # True while a synchronized gain switch may be pending on some boards
         self._mode = None
         self._tx_power = None
         self._packet_receiver = None
@@ -596,6 +598,11 @@ class chFPGAArrayMethods(ArrayMethods):
 
             None
         """
+
+        if self._gain_switch_armed:
+            raise RuntimeError(
+                f'{self!r}: A gain switch is pending. A SYNC resets the frame counters and the gain bank in '
+                f'use, so the switch must be cancelled (or completed) first.')
 
         # Don't try to check the SYNC status if we don't have a SYNC engine (REFCLK) in the firmware of all boards
 
@@ -1287,9 +1294,10 @@ class chFPGAArrayMethods(ArrayMethods):
 
             when (int, str or None): When to make the new table active:
 
-                - ``'now'`` or a negative integer: activate immediately.
+                - ``'now'``: activate immediately.
                 - ``None``: write the bank but do not switch.
-                - a non-negative integer: activate at that frame number.
+                - a positive integer: number of the first frame that uses the new table. Use
+                  :meth:`schedule_gains_async` instead to have the lead time checked.
 
             gain_timestamps (dict or float or None): Unix timestamps with the
                 same key layout as ``gains``, or a single timestamp applied to
@@ -1299,6 +1307,9 @@ class chFPGAArrayMethods(ArrayMethods):
 
             None
         """
+        if bank is None or bank < 0:
+            bank = (await self.get_common_gain_bank_async()) ^ 1
+
         # make sure we have a board-id-based gain table
         gains = self.group_gains_per_board_id(gains)
 
@@ -1311,8 +1322,18 @@ class chFPGAArrayMethods(ArrayMethods):
             gain_timestamp = gain_timestamps[board_id] if isinstance(gain_timestamps, dict) else gain_timestamps
             mb = self.fpga_array.get_iceboard_from_id(board_id)
             self.logger.debug(f'{self.fpga_array!r}: Setting digital gains for (crate,slot)={board_id} ({mb.get_formatted_id()})')
-            mb.set_gains(gain=g, bank=bank, when=None, gain_timestamp=gain_timestamp)
-            await asyncio.sleep(0)
+            # Write one channel at a time so the event loop is not blocked for long, holding the lock of
+            # the command link so other tasks (e.g. metrics) do not interleave with the writes.
+            if not isinstance(g, dict):  # same gain specification for the whole board
+                async with mb.mmi_lock():
+                    mb.set_gains(gain=g, bank=bank, when=None, gain_timestamp=gain_timestamp)
+                await asyncio.sleep(0)
+                continue
+            for ch, ch_gain in g.items():
+                ts = gain_timestamp[ch] if isinstance(gain_timestamp, dict) else gain_timestamp
+                async with mb.mmi_lock():
+                    mb.set_gains(gain=[(ch, ch_gain)], bank=bank, when=None, gain_timestamp=ts)
+                await asyncio.sleep(0)
 
         if when is not None:
             await self.switch_gains_async(bank=bank, when=when)
@@ -1341,17 +1362,225 @@ class chFPGAArrayMethods(ArrayMethods):
         return board_based_gains
 
     def get_next_gain_bank(self):
-        """Return the currently unused scaler gain bank of the first channel.
-
-        Reads channel 0 of the first board only. The caller must ensure no
-        gain switch happens between this call and the subsequent write.
+        """Return the scaler gain bank that is not in use.
 
         Returns:
 
-            int: Inactive bank number (0 or 1) of that first channel, not a
-            per-channel map.
+            int: Inactive bank number (0 or 1).
+
+        Raises:
+
+            RuntimeError: if the boards or channels do not all use the same bank.
         """
-        return self.ib[0].get_next_gain_bank()[0]
+        banks = {b for ib_banks in self.ib.get_next_gain_bank() for b in ib_banks}
+        if len(banks) != 1:
+            raise RuntimeError(f'{self.fpga_array!r}: The channels do not all use the same gain bank')
+        return banks.pop()
+
+    async def get_gain_bank_status_async(self):
+        """Return the gain bank switching state of every channel.
+
+        Returns:
+
+            dict: ``{chan_id: status}``, where ``chan_id`` is ``(crate, slot, channel)`` and ``status`` is
+                described in ``SCALER.get_gain_bank_status()``.
+        """
+        status = {}
+        for mb in self.ib:
+            async with mb.mmi_lock():
+                board_status = mb.get_gain_bank_status()
+            for ch, st in board_status.items():
+                status[mb.get_id(ch)] = st
+            await asyncio.sleep(0)
+        return status
+
+    async def get_common_gain_bank_async(self):
+        """Return the gain bank in use on all the channels of the array. Raises if they differ."""
+        status = await self.get_gain_bank_status_async()
+        banks = {st['current'] for st in status.values()}
+        if len(banks) != 1:
+            raise RuntimeError(
+                f'{self.fpga_array!r}: The channels do not all use the same gain bank: '
+                f'{ {cid: st["current"] for cid, st in status.items()} }')
+        return banks.pop()
+
+    async def schedule_gains_async(
+            self, gains, frame, gain_timestamps=None, min_lead_frames=0, max_lead_frames=2**31,
+            read_back=True):
+        """Write gains in the inactive bank and switch every channel to them at the same frame.
+
+        Only floating point gains are supported. Nothing is armed unless every check passes and every
+        board is written in time.
+
+        Parameters:
+
+            gains (dict): ``{(crate, slot, channel): (glin, glog)}``. Must contain exactly all the
+                channels of the array. ``glog`` must be 0 or -1 (floating point gains). ``glin`` must
+                already be quantized with :func:`quantize_theoretical_gains` (as in the gains archive),
+                so the SCALERs store exactly these values.
+
+            frame (int): Full (48-bit) number of the first frame that uses the new gains.
+
+            gain_timestamps (dict or float or None): see :meth:`set_gains_async`.
+
+            min_lead_frames, max_lead_frames (int): Allowed range for the number of frames between the
+                current frame and ``frame``. Checked before writing. The minimum is not required to
+                still hold after writing, but at least ``ARM_MARGIN_S`` must then remain to arm all the
+                boards. ``max_lead_frames`` cannot exceed 2**31 because the hardware compares 32 bits.
+
+            read_back (bool): If True, read the gains back from the FPGAs after writing them, and raise
+                if they differ from the gains that should have been written.
+
+        Returns:
+
+            dict: ``bank``, ``frame``, ``frame_at_start``, ``frame_before_arming``, ``write_time`` and
+                ``read_back_time`` (seconds, None if not read back).
+
+        Raises:
+
+            ValueError: invalid arguments, including gains that are not quantized. Nothing was written.
+            RuntimeError: the switch is not armed and the gains in use did not change.
+            GainSwitchError: failure once arming had started. Channels may be armed, or may use
+                different gains.
+        """
+        if isinstance(frame, bool) or not isinstance(frame, (int, np.integer)) or frame < 1:
+            raise ValueError(f'frame must be a positive integer, got {frame!r}')
+        if not 0 <= min_lead_frames < max_lead_frames <= 2**31:
+            raise ValueError(f'Invalid lead limits: min={min_lead_frames}, max={max_lead_frames}')
+
+        # Check the channels for the gains
+        expected = set(self.fpga_array.get_channel_ids())
+        if set(gains) != expected:
+            raise ValueError(
+                f'The gains do not match the channels of the array. Missing channels: {sorted(expected - set(gains), key=str)}. '
+                f'Unknown channels: {sorted(set(gains) - expected, key=str)}')
+        glogs = {int(glog) for _, glog in gains.values()}
+        if not (glogs == {0} or glogs == {-1}):
+            raise ValueError(f'Only floating point gains can be scheduled (log gain of 0 or -1 everywhere). Got log gains {sorted(glogs)}')
+        # The gains must already be quantized (as stored in the gains archive), so the values in the
+        # SCALERs are exactly the ones given. Quantizing quantized gains returns them unchanged.
+        # This also validates the values before anything is written.
+        gains = {cid: (np.asarray(glin), glog) for cid, (glin, glog) in gains.items()}
+        not_quantized = {cid: int(np.sum(quantize_theoretical_gains(glin) != glin))
+                         for cid, (glin, _) in gains.items()}
+        not_quantized = {cid: n for cid, n in not_quantized.items() if n}
+        if not_quantized:
+            raise ValueError(f'Some gains are not quantized (number of bins per channel: {not_quantized}). '
+                             f'Use quantize_theoretical_gains() before archiving or scheduling them.')
+
+        # Check the state of the array
+        now = await self.ib[0].get_frame_number48_async()
+        self._check_gain_switch_lead(frame, now, min_lead_frames, max_lead_frames)
+        if self._gain_switch_armed:
+            raise RuntimeError(f'{self.fpga_array!r}: A gain switch is already pending')
+        status = await self.get_gain_bank_status_async()
+        not_idle = {cid: st for cid, st in status.items() if st['armed'] or st['current'] != st['target']}
+        if not_idle:
+            raise RuntimeError(f'{self.fpga_array!r}: Some channels already have a pending gain switch: {not_idle}')
+        banks = {st['current'] for st in status.values()}
+        if len(banks) != 1:
+            raise RuntimeError(f'{self.fpga_array!r}: The channels do not all use the same gain bank: {status}')
+        bank = banks.pop() ^ 1
+        for mb in self.ib:
+            skipped = [ch.chan_number for ch in mb.get_channelizers() if ch.chan_number not in mb.default_channels]
+            if skipped:
+                raise RuntimeError(f'{mb!r}: channels {skipped} are not in the default channels, so their gains would not be set')
+            async with mb.mmi_lock():
+                bad = [ch.chan_number for ch in mb.get_channelizers()
+                       if ch.SCALER.USE_COMPLEX_GAINS or not ch.SCALER.USE_FLOAT_GAINS]
+            if bad:
+                # This mode is common to both banks, so it cannot change without affecting the live data
+                raise RuntimeError(f'{mb!r}: channels {bad} do not currently use floating point gains')
+
+        # Write the inactive bank
+        t0 = time.time()
+        await self.set_gains_async(
+            {cid: (np.asarray(glin), -1) for cid, (glin, _) in gains.items()},
+            bank=bank, when=None, gain_timestamps=gain_timestamps)
+        write_time = time.time() - t0
+
+        # Read back
+        read_back_time = None
+        if read_back:
+            t0 = time.time()
+            for mb in self.ib:
+                for ch in mb.get_channelizers():
+                    cid = mb.get_id(ch.chan_number)
+                    async with mb.mmi_lock():
+                        actual = ch.SCALER.get_gain_table(bank=bank, use_cache=False)
+                    if not np.array_equal(actual, gains[cid][0]):
+                        raise RuntimeError(
+                            f'{self.fpga_array!r}: The gains read back from channel {cid} bank {bank} differ from those '
+                            f'that were written in {int(np.sum(np.asarray(actual) != gains[cid][0]))} bins. The switch was not armed.')
+                    await asyncio.sleep(0)
+            read_back_time = time.time() - t0
+
+        # Make sure there is still time to arm all the boards
+        before_arming = await self.ib[0].get_frame_number48_async()
+        margin = int(np.ceil(self.ARM_MARGIN_S * self.ib[0].FRAME_RATE))
+        self._check_gain_switch_lead(frame, before_arming, margin, max_lead_frames)
+
+        await self.switch_gains_async(bank=bank, when=int(frame))
+
+        # The last board must have been armed before the target frame
+        try:
+            after_arming = await self.ib[0].get_frame_number48_async()
+        except Exception as e:
+            raise GainSwitchError(
+                f'{self.fpga_array!r}: The gain switch is armed but the frame number cannot be read: {e}') from e
+        if after_arming >= frame:
+            raise GainSwitchError(
+                f'{self.fpga_array!r}: The boards were still being armed at frame {frame} (now at {after_arming}). '
+                f'Some of them may not have switched. Check the gain bank status.')
+
+        return dict(
+            bank=bank, frame=int(frame), frame_at_start=now, frame_before_arming=before_arming,
+            write_time=write_time, read_back_time=read_back_time)
+
+    # Time that must remain before the target frame when the boards start being armed, in seconds
+    ARM_MARGIN_S = 5.0
+
+    def _check_gain_switch_lead(self, frame, now, min_lead_frames, max_lead_frames):
+        lead = frame - now
+        if not min_lead_frames <= lead <= max_lead_frames:
+            rate = self.ib[0].FRAME_RATE
+            raise RuntimeError(
+                f'{self.fpga_array!r}: Cannot switch gains at frame {frame}: it is {lead} frames ({lead / rate:.3f} s) after the '
+                f'current frame {now}. It must be between {min_lead_frames} ({min_lead_frames / rate:.3f} s) and '
+                f'{max_lead_frames} ({max_lead_frames / rate:.3f} s) frames away. The switch was not armed.')
+
+    async def cancel_gain_switch_async(self):
+        """Cancel a pending gain switch on all the boards, keeping the gains in use.
+
+        All boards are attempted even if some fail.
+
+        Raises:
+
+            RuntimeError: listing the boards that failed, or that switched while being cancelled.
+        """
+        errors = []
+        for mb in self.ib:
+            try:
+                async with mb.mmi_lock():
+                    mb.cancel_gain_switch()
+            except Exception as e:
+                errors.append(str(e) or repr(e))
+            await asyncio.sleep(0)
+        if errors:
+            # Some boards may still be armed: keep the flag so a SYNC is still refused
+            raise RuntimeError(f'{self.fpga_array!r}: Error cancelling the gain switch: ' + '; '.join(errors))
+        self._gain_switch_armed = False
+
+    async def finish_gain_switch_async(self):
+        """Turn off synchronization on all the boards after a completed switch.
+
+        Raises RuntimeError if any channel did not switch.
+        """
+        for mb in self.ib:
+            async with mb.mmi_lock():
+                mb.finish_gain_switch()
+            await asyncio.sleep(0)
+        self._gain_switch_armed = False
 
     async def switch_gains_async(self, bank=-1, when='now'):
         """Switch every channelizer to gain ``bank`` at time ``when``.
@@ -1362,14 +1591,51 @@ class chFPGAArrayMethods(ArrayMethods):
                 channelizer's currently unused bank.
 
             when (str, int or None): ``'now'`` switches immediately; ``None``
-                does not switch; an integer is the frame number at which the
-                switch occurs (synchronized gain switching).
+                does not switch; a positive integer is the number of the first
+                frame that uses the bank (synchronized gain switching).
 
         Returns:
 
             None
         """
-        self.ib.switch_gains(bank=bank, when=when)
+        if when is None:
+            return
+        # Check the arguments first: a failure below cancels the switch on all boards
+        if when != 'now' and (isinstance(when, bool) or not isinstance(when, (int, np.integer)) or when < 1):
+            raise ValueError(f"when must be 'now', None or a positive frame number, got {when!r}")
+        if self._gain_switch_armed:
+            raise RuntimeError(f'{self.fpga_array!r}: A gain switch is already pending')
+        if bank is None or bank < 0:
+            bank = (await self.get_common_gain_bank_async()) ^ 1
+        if bank not in (0, 1):
+            raise ValueError(f'bank must be 0 or 1, got {bank!r}')
+        synchronized = when != 'now'
+        if synchronized:
+            self._gain_switch_armed = True
+        try:
+            for mb in self.ib:
+                async with mb.mmi_lock():
+                    mb.switch_gains(bank=bank, when=when)
+                await asyncio.sleep(0)
+        except Exception as e:
+            if not synchronized:
+                raise
+            # Do not leave some boards armed and others not
+            try:
+                await self.cancel_gain_switch_async()
+                status = await self.get_gain_bank_status_async()
+            except Exception as e2:
+                raise GainSwitchError(
+                    f'{self.fpga_array!r}: Arming the gain switch failed ({e}), and cancelling it also failed ({e2}). '
+                    f'The channels may use different gains.') from e
+            switched = [cid for cid, st in status.items() if st['current'] == bank]
+            if switched:
+                raise GainSwitchError(
+                    f'{self.fpga_array!r}: Arming the gain switch failed ({e}). It was cancelled, but channels {switched} '
+                    f'already use gain bank {bank}.') from e
+            raise RuntimeError(
+                f'{self.fpga_array!r}: Arming the gain switch failed and was cancelled on all boards. '
+                f'The gains in use did not change. {e}') from e
 
 
 
