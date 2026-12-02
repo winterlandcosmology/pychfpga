@@ -1555,18 +1555,20 @@ class FPGAMaster(object):
         # Load the initial gains from the archive into gain bank #0. Without `initial_gain_update_id`,
         # use the first update of the most recent archive file: the reference set of an archive with
         # several sets, or the only set of an older archive.
+        # An empty archive is an error (EmptyGainArchiveError): starting anyway would leave the boards
+        # running with default gains. Note that an empty archive is falsy, so don't test self.gain_hdf5 here.
         if conf.fpga.load_initial_gains:
             initial_update_id = conf.fpga.get('initial_gain_update_id', None)
-            if initial_update_id is None and self.gain_hdf5:
-                initial_update_id = self.gain_hdf5.first_update_of_last_file()
+            if initial_update_id is None:
+                try:
+                    initial_update_id = self.gain_hdf5.first_update_of_last_file()
+                except digital_gain.EmptyGainArchiveError as e:
+                    self.log.error(f'{self!r}: load_initial_gains is set, but {e}')
+                    raise
                 self.log.info(f'{self!r}: No initial_gain_update_id in the config. Loading the first update of '
                               f'the most recent gain archive file: {initial_update_id} '
                               f'({self.gain_hdf5.get_filename(initial_update_id)})')
-            if initial_update_id is None:
-                self.log.warning(f'{self!r}: load_initial_gains is set but the digital gain archive is empty. '
-                                 f'No gains were loaded.')
-            else:
-                await self.load_gains(update_id=initial_update_id, bank=0, when='now')
+            await self.load_gains(update_id=initial_update_id, bank=0, when='now')
 
         # Compute new gains if requested
         if self.config.fpga.compute_gains.enable:
