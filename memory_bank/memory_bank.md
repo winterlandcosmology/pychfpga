@@ -4,6 +4,36 @@ This is a running log of development work done with AI tools on the `pychfpga` p
 
 ---
 
+## December 1, 2026 - Dynamic digital gains (scheduled, synchronized gain bank switching)
+
+### Task: Switch every Scaler to a pre-computed set of gains on a requested frame, while the F-Engine runs
+
+Full description, diagrams, endpoints, config keys and what is confirmed: `docs/source/chord/dynamic_digital_gains.md`
+(same file in f-engine-tools: `docs/dynamic_digital_gains.md`).
+
+#### What was done
+- **Scaler / chFPGA / FPGAArray** (`scaler.py`, `chfpga.py`, `chfpga_array_methods.py`): write the bank not in use, arm all the
+  Scalers for frame N (writes N-1, safe arming order), check, cancel, finish. `quantize_theoretical_gains()` gives the stored values
+  without a board. `get_frame_number48_async()` reads on the event loop (fixes TCPipe "protocol/parse error").
+- **fpga_master**: endpoints `list-gains`, `schedule-gains`, `get-gain-switch-status`, `cancel-gain-switch`, `clear-gain-fault`,
+  `get-stream-id-map`; states idle/busy/armed/fault; a watcher checks the result and latches faults.
+- **Archive** (`digital_gain.py`): unknown `update_id` raises; `list_updates()`, `get_filename()`, `is_float_set()`.
+- **raw_acq**: `start-fft` / `get-fft` (RMS and mean |x|), no correlator processor without a firmware correlator, receive-thread
+  errors reported. Decoder (`raw_data_packet_processor.py`): no in-place shift (SCALER data was shifted twice), counts per source,
+  complex buffers resized on a UCAP mode change.
+- **Tests**: `tests/test_dynamic_gains.py`, `tests/dynamic_gains_hw_tests.py`, raw_acq and decoder tests. In f-engine-tools: system test
+  (`tests/dynamic_gains_system_test/`), plotting notebook, and the GNSS low1/low2 targets in the gain service and notebooks.
+
+#### Result
+- Crate 013: switches happen on the scheduled frame (notebook check, UCAP modes 3 and 0), Scaler levels follow the targets, and the
+  system test through fpga_master and raw_acq passes. Not yet deployed on the main system.
+
+#### Open
+- Production archive and `fpga.initial_gain_update_id` (reference) in the production config; UTC to frame conversion for clients;
+  a lock inside TCPipe for JF's threaded IRIG-B/frame-time reads (with JF); raw_acq decodes both sources (wasted work only).
+
+---
+
 ## August 21, 2025 - Network Settings Verification Integration
 
 ### Task: Integrate Network Configuration Verification
@@ -696,4 +726,3 @@ the `common/` receivers, and surface per-capture health info (ADC flags, UCAP ov
 - **`apps/periscope_correlator/app.py` still uses the old synchronous POCKET_CORRELATOR API**
   (sync construction, `pc.ucap.OUTPUT_SOURCE_SEL`, `pc.corr_receiver.socket`, old gain/return
   signatures). It needs its own independent async overhaul (deferred, out of scope for this pass).
-
