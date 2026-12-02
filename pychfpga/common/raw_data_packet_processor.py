@@ -114,7 +114,9 @@ class RawDataPacketProcessor(PacketProcessorBase):
     The decode path is intentionally copy-lean:
     - incoming packet bytes are scattered into ``raw_data`` in one vectorized write,
     - simple output formats return views into ``raw_data``,
-    - transformed output is written into preallocated ``formatted_data``,
+    - transformed output is written into preallocated per-source ``formatted_data_bufs``
+      (and ``fmt_cdata*`` for complex data); ``raw_data`` is never modified, so the same
+      rows can be decoded more than once, or for both sources,
     - formatting relies on NumPy views/reshape/slicing/bit operations.
     """
 
@@ -225,8 +227,11 @@ class RawDataPacketProcessor(PacketProcessorBase):
             "target_mode",
         )
 
-        # Recompute output buffer arrays if the packet geometry parameter has changed 
-        if state.has_changed(static_state_attrs, context=static_state_attrs):  
+        # Recompute output buffer arrays if the packet geometry parameter has changed.
+        # Kept in a variable: the complex output buffers below also depend on the geometry, and the
+        # ack at the end of this block clears has_changed().
+        geometry_changed = state.has_changed(static_state_attrs, context=static_state_attrs)
+        if geometry_changed:
             if self.verbose:
                 print(f"update_config: static state attributes have changed. Buffers will be cleared.")
 
@@ -305,7 +310,9 @@ class RawDataPacketProcessor(PacketProcessorBase):
             if not isinstance(cf, State):
                 cf = State(cf)
                 state.capture_format[source] = cf
-            if cf.has_changed(context=dynamic_state_attrs[source]):
+            # The complex output buffers depend on the format (cf) and on the geometry (max_timestamps,
+            # FRAMES_PER_BURST, NCHAN, BYTES_PER_FRAME), e.g. a UCAP mode change with the same format.
+            if geometry_changed or cf.has_changed(context=dynamic_state_attrs[source]):
                 if cf.fmt_is_complex:
                     fmt_bus_width = int(cf.fmt_bus_width)
                     fmt_data_width = int(cf.fmt_data_width)
@@ -387,7 +394,15 @@ class RawDataPacketProcessor(PacketProcessorBase):
             data = data[..., ::2] #drop every second byte
             right_shift -= 64
         if right_shift > 0:
-            np.right_shift(data, right_shift, data)
+            # Shift into this source's formatted buffer, never in place: ``raw_data`` must stay
+            # unchanged so the same rows can be decoded again (e.g. once per source in raw_acq).
+            fmt_buf = self.resize_buffer(
+                ('formatted_data_bufs', source), self.raw_data.shape, element_dtype=np.uint8)
+            out = fmt_buf[rows].view(integer_dtype)
+            if scalar_bytes > 8:
+                out = out[..., ::2]
+            np.right_shift(data, right_shift, out=out)
+            data = out
 
         if cf.use_offset_encoding:
             # Offset-binary codes are fmt_data_width bits, MSB-aligned in the bus
@@ -414,8 +429,8 @@ class RawDataPacketProcessor(PacketProcessorBase):
             sources = sources.swapaxes(-1,-2).reshape(n_ts * frames_per_burst, -1)
             counts = counts.swapaxes(-1,-2).reshape(n_ts * frames_per_burst, -1) * (sources==source)
         else:
-            sources = (sources==source).any(axis=-1)
-            counts = counts.sum(axis=-1)
+            # Only count frames that came from the requested source.
+            counts = (counts * (sources == source)).sum(axis=-1)
 
         if not is_complex:
             return ts, data, counts

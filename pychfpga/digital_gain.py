@@ -199,20 +199,6 @@ class DigitalGainArchive(Hdf5Archive):
 
         return output_file
 
-    def get_current_gain_file(self):
-        """Get the full file path of the current digital gains file"""
-        
-        digital_gains_parent_path = f'{self.output_dir}/{self.attrs['acquisition_name']}'
-
-        files = os.listdir(f'{gain_hdf5.output_dir}/{gain_hdf5.attrs['acquisition_name']}')
-
-        if len(files) == 1:
-            digital_gains_path = f'{digital_gains_parent_path}/{files[0]}'
-        else:
-            raise NotImplementedError('Recovering the current ') # FIXME
-
-        return
-
     def change_file(self, smp, **kwargs):
         """Boolean indicating if the current gains should be written to new file.
 
@@ -305,10 +291,14 @@ class DigitalGainArchive(Hdf5Archive):
             Dictionary of format {'input_serial_number': gain_timestamp, ...}
 
         The ``input_serial_number`` values are unicode strings (not bytes, as in the archive)
+
+        Raises
+        ------
+        KeyError
+            If there is no such update in the archive.
         """
 
-        if update_id is None:
-            update_id = self.last_update_id
+        update_id = self.resolve_update_id(update_id)
 
         gain_coeff = self.read(update_id, 'gain_coeff')
         gain_exp = self.read(update_id, 'gain_exp')
@@ -321,6 +311,78 @@ class DigitalGainArchive(Hdf5Archive):
             compute_time[inp] = gain_timestamp[ii]
 
         return gain, compute_time
+
+    def resolve_update_id(self, update_id=None):
+        """Return the unique id of an update, making sure that it exists.
+
+        Parameters
+        ----------
+        update_id : str, float or None
+            Unique update_id, or unix timestamp (selects the most recent update at that time), or
+            None (selects the last update).
+
+        Returns
+        -------
+        update_id : str
+
+        Raises
+        ------
+        KeyError
+            If there is no such update in the archive.
+        """
+        if update_id is None:
+            uid = self.last_update_id
+            if uid is None:
+                raise KeyError('The digital gain archive is empty')
+            return uid
+        try:
+            _, uid, _ = self.lookup[update_id]
+        except KeyError:
+            raise KeyError(f'There is no digital gain update {update_id!r} in the archive') from None
+        return uid
+
+    def get_filename(self, update_id=None):
+        """Return the full path of the archive file that contains an update."""
+        index, _, _ = self.lookup[self.resolve_update_id(update_id)]
+        return os.path.abspath(self.reader[index[0]].filename)
+
+    def list_updates(self):
+        """Return the updates in the archive, oldest first.
+
+        Returns
+        -------
+        updates : list of dict
+            With keys ``update_id``, ``update_time`` (unix time) and ``filename``.
+        """
+        return [dict(update_id=uid, update_time=float(timestamp), filename=self.get_filename(uid))
+                for _, _, uid, timestamp in self.lookup.get_summary()]
+
+    def first_update_of_last_file(self):
+        """Return the first update_id of the archive file that contains the most recent update.
+
+        This is the default set of gains loaded when ``fpga_master`` starts. Archives with several sets
+        (e.g. dynamic digital gains) are written with the reference set first, and older archives
+        usually contain a single update, which is then the most recent one.
+
+        Raises
+        ------
+        KeyError
+            If the archive is empty.
+        """
+        updates = self.list_updates()
+        if not updates:
+            raise KeyError('The digital gain archive is empty')
+        last_file = updates[-1]['filename']
+        return next(u['update_id'] for u in updates if u['filename'] == last_file)
+
+    def is_float_set(self, update_id=None):
+        """Tell if an update contains floating point gains.
+
+        There is no explicit flag in the archive. Floating point gains are those whose log gain is 0
+        for every input. Archives written before 2026-09-26 used -1 instead.
+        """
+        gain_exp = np.unique(self.read(self.resolve_update_id(update_id), 'gain_exp'))
+        return gain_exp.size == 1 and int(gain_exp[0]) in (0, -1)
 
     @property
     def chan_id(self):
