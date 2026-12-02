@@ -111,6 +111,7 @@ class TestFFT(TestModule):
             np.full(int(self.data.NUM_BINS), self.SCALER_COMPLEX_GAIN, dtype=np.float64),
             postscaler=self.SCALER_COMPLEX_POSTSCALER,
             channels=channels,
+            when='now',
         )
         samples_per_frame = int(self.board.ADC_SAMPLES_PER_FRAME)
         if samples_per_frame <= 0 or samples_per_frame & (samples_per_frame - 1):

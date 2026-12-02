@@ -490,9 +490,104 @@ def test_transformed_format_uses_formatted_output_buffer():
     assert out is not None
     ts, data, counts = out
 
-    assert np.shares_memory(data, processor.raw_data)
+    assert not np.shares_memory(data, processor.raw_data)
+    assert np.shares_memory(data, processor.formatted_data_bufs[0])
     d = np.asarray(data, dtype=np.int16).reshape(-1)
     np.testing.assert_array_equal(d[:4], np.array([1, 2, 3, 4], dtype=np.int16))
+
+
+def test_shifted_decode_leaves_raw_data_unchanged_and_repeats():
+    processor, pr = make_processor(n_packets=2, format="14")
+    write_packet(processor, pr, 0, stream_id=10, ts=11, payload=[0, 4, 0, 8])
+    write_packet(processor, pr, 1, stream_id=11, ts=11, payload=[0, 12, 0, 16])
+    processor.process_udp_packets()
+    rows = processor.out_rows
+    raw_before = processor.raw_data[rows].copy()
+
+    _ts, first, _counts = processor.get_formatted_data(rows, source=0)
+    first = np.array(first)
+    _ts, second, _counts = processor.get_formatted_data(rows, source=0)
+
+    np.testing.assert_array_equal(processor.raw_data[rows], raw_before)
+    np.testing.assert_array_equal(second, first)
+    np.testing.assert_array_equal(np.asarray(second).reshape(-1)[:4], [1, 2, 3, 4])
+
+
+def _adc_and_scaler_processor():
+    """One channel with a 14-bit ADC format (source 0) and a 4+4-bit two's complement SCALER
+    format in 16-bit slots (source 1), like CRS capture type 3 (fft_4bit)."""
+    cf0 = decode_format_string("14")
+    cf1 = State(
+        fmt_bus_width=16,
+        fmt_data_width=4,
+        fmt_is_complex=True,
+        fmt_interleave_factor=1,
+        use_offset_encoding=False,
+    )
+    processor, _pr = make_processor(
+        n_packets=2,
+        frames_per_burst=1,
+        bytes_per_sample=2,
+        samples_per_frame=4,
+        bytes_per_frame=8,
+        bytes_per_subframe=8,
+        packets_per_channel_per_burst=1,
+        logical_frames_per_burst=1,
+        fft_bins_per_word=1,
+        capture_bits_per_word=16,
+        source=1,
+        stream_ids=(10,),
+        channels=(0,),
+        capture_format=[cf0, cf1],
+    )
+    return processor
+
+
+def _fill_row(processor, values, source):
+    packed = (np.asarray(values, dtype=np.int16) << 12).astype(">i2")
+    processor.raw_data[0, 0, : packed.nbytes] = packed.view(np.uint8)
+    processor.ts_array[0] = 1
+    processor.raw_data_count[0, 0, :] = 1
+    processor.raw_source[0, 0, :] = source
+    processor._set_out_rows(0, 1)
+
+
+def test_scaler_rows_decode_correctly_after_adc_decode():
+    """raw_acq decodes every row block for source 0 and then source 1; the SCALER values
+    must not be shifted twice (this gave |x| ~ 0.7 instead of ~2 in the dynamic gains test)."""
+    processor = _adc_and_scaler_processor()
+    _fill_row(processor, [-7, 7, 3, -4], source=1)
+    raw_before = processor.raw_data[0:1].copy()
+
+    processor.get_formatted_data(slice(0, 1), source=0)
+    _ts, data, counts = processor.get_formatted_data(slice(0, 1), source=1)
+
+    np.testing.assert_array_equal(data, np.asarray([[[-7 + 7j, 3 - 4j]]], dtype=np.complex64))
+    np.testing.assert_array_equal(counts, [[1]])
+    np.testing.assert_array_equal(processor.raw_data[0:1], raw_before)
+
+
+def test_unsplit_counts_only_include_requested_source():
+    """Real (unsplit) formats must not count frames from the other source as valid."""
+    processor = _adc_and_scaler_processor()
+    _fill_row(processor, [-7, 7, 3, -4], source=1)
+    _ts, _data, counts = processor.get_formatted_data(slice(0, 1), source=0)
+    np.testing.assert_array_equal(counts, [[0]])
+
+    _fill_row(processor, [1, 2, 3, 4], source=0)
+    _ts, _data, counts = processor.get_formatted_data(slice(0, 1), source=0)
+    np.testing.assert_array_equal(counts, [[1]])
+    _ts, _data, counts = processor.get_formatted_data(slice(0, 1), source=1)
+    np.testing.assert_array_equal(counts, [[0]])
+
+
+def test_create_output_buffer_probe_does_not_modify_raw_data():
+    processor = _adc_and_scaler_processor()
+    _fill_row(processor, [-7, 7, 3, -4], source=1)
+    raw_before = processor.raw_data.copy()
+    processor.create_output_buffer(4, source=0)
+    processor.create_output_buffer(4, source=1)
+    np.testing.assert_array_equal(processor.raw_data, raw_before)
 
 
 def test_output_only_reconfiguration_reuses_raw_buffer():
@@ -529,6 +624,43 @@ def test_geometry_reconfiguration_reallocates_when_shape_changes():
     assert processor.raw_data is not raw_data
     assert processor.FRAMES_PER_BURST == 2
     assert processor.n_ts == 0
+
+
+def test_geometry_change_with_same_complex_format_resizes_complex_buffers():
+    """A UCAP mode change (fewer streams, more frames per burst) with the same SCALER capture format must
+    resize the complex output buffers too. Before the fix they kept the old number of streams, and decoding
+    raised "could not broadcast input array from shape (16,16,8192) into shape (16,128,8192)"."""
+    cf1 = dict(fmt_bus_width=16, fmt_data_width=4, fmt_is_complex=True, fmt_interleave_factor=1,
+               use_offset_encoding=False)
+    geometry = dict(bytes_per_sample=2, samples_per_frame=4, bytes_per_frame=8, bytes_per_subframe=8,
+                    fft_bins_per_word=1, capture_bits_per_word=16, source=1)
+    # Like UCAP mode 0: 2 streams, 1 frame per burst
+    processor, _pr = make_processor(
+        n_packets=2, frames_per_burst=1, packets_per_channel_per_burst=1, logical_frames_per_burst=1,
+        stream_ids=(10, 11), channels=(0, 1),
+        capture_format=[_unused_capture_format_slot(), State(**cf1)], **geometry)
+    assert processor.fmt_cdata1[1].shape[1] == 2
+
+    # Like UCAP mode 3: 1 stream, 2 frames per burst, same capture format
+    cfg = default_config(frames_per_burst=2, packets_per_channel_per_burst=2, logical_frames_per_burst=2,
+                         stream_ids=(10,), channels=(0,), **geometry)
+    processor.config.update_from({k: v for k, v in cfg.items() if k != "capture_format"})
+    processor.update_config()
+    assert processor.NCHAN == 1 and processor.FRAMES_PER_BURST == 2
+    assert processor.fmt_cdata1[1].shape[1] == 1
+
+    values = np.array([[-7, 7, 3, -4], [1, -1, 0, 5]], dtype=np.int16)  # (frame, Re/Im pairs)
+    packed = (values << 12).astype(">i2")
+    processor.raw_data[0, 0, : packed.nbytes] = packed.view(np.uint8).reshape(-1)
+    processor.ts_array[0] = 1
+    processor.raw_data_count[0, 0, :] = 1
+    processor.raw_source[0, 0, :] = 1
+    processor._set_out_rows(0, 1)
+
+    _ts, data, counts = processor.get_formatted_data(slice(0, 1), source=1)
+    expected = np.array([[[-7 + 7j, 3 - 4j]], [[1 - 1j, 0 + 5j]]], dtype=np.complex64)
+    np.testing.assert_array_equal(data, expected)
+    np.testing.assert_array_equal(counts, [[1], [1]])
 
 
 def test_read_raw_frames_split_kwarg_yields_per_frame_width():

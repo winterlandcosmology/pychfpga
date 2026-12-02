@@ -109,7 +109,7 @@ def fft_processor():
 def _start_fft_rms(proc, n_bins, n_frames):
     """Pre-size RMS buffers so the first frame does not reset acquisition state."""
     proc._alloc_fft_rms_buffers(proc.NCHAN, n_bins)
-    asyncio.run(proc.start_fft_rms_async(list(proc.stream_ids), target_gain_bank=0, number_of_frames=n_frames))
+    asyncio.run(proc.start_fft_async(list(proc.stream_ids), target_gain_bank=0, number_of_frames=n_frames))
 
 
 def _emit_complex_frames(proc, spectra, counts_val=1):
@@ -197,7 +197,7 @@ def test_start_fft_rms_rejects_non_complex_decoder():
     )
     proc = FFTDataProcessor(_DummyPacketReceiver(), mock_raw, stream_ids=(10,))
     with pytest.raises(RuntimeError, match='complex capture_format'):
-        asyncio.run(proc.start_fft_rms_async([10], target_gain_bank=0, number_of_frames=2))
+        asyncio.run(proc.start_fft_async([10], target_gain_bank=0, number_of_frames=2))
 
 
 def test_direct_gain_caps_zero_rms_bins():
@@ -401,7 +401,8 @@ def test_end_to_end_direct_gain_from_fft_rms(two_channel_calc, fft_processor):
     spectra = np.tile(spectrum, (n_frames, 1, 1))
     _emit_complex_frames(proc, spectra)
 
-    sid, rms = asyncio.run(proc.get_fft_rms_async())
+    out = asyncio.run(proc.get_fft_async('rms'))
+    sid, rms = out['stream_ids'], out['rms']
     assert sid[0] == 10
     np.testing.assert_allclose(rms[0, 1], re_val, rtol=1e-5)
 

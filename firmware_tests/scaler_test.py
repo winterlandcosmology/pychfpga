@@ -125,6 +125,8 @@ class TestScaler(TestModule):
             prober_user_flags=self.data.CAPTURE_WIDTH <= 4 if self.data.PLATFORM == 'ICE' else None,
             scaler_rounding_mode=0,
             symmetric_saturation=False)
+        # A previous test may have left bank 1 in use. set_gains() does not switch banks unless `when` is specified.
+        self.board.switch_gains(bank=0, when='now')
         self.logger.debug("Setup channelizer for testing scaler")
 
     def get_test_param(self, test_name, param_name, default):
