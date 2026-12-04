@@ -121,20 +121,49 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   (hirax-corr-00) reaches 10.10.2.x through a router, so mDNS never sees the
   boards: the crate scripts list the ARMs by IP (`crate_common.DEFAULT_HWM`),
   and an hwm by backplane serial ('bp16 012:0') does not work from there.
+- **ICE crates (MGK7BP16): one backplane I2C reader per crate.** CRS crates
+  do not have this problem.
+  - Mechanism (hardware, cannot be fixed): every IceBoard reaches the shared
+    backplane I2C network through a gate, and all gates have the same I2C
+    address. When one ARM closes its gate, it closes the others too, possibly
+    in the middle of a transaction. So two ARMs on the backplane bus at once
+    can hang an ARM: HTTP stops, then ping.
+  - Only a crate power cycle recovers a hung ARM; `reset_arm_on_slot` does
+    not.
+  - Backplane I2C covers backplane temperatures, voltage/current/power, the
+    fan tray, backplane QSFP-present, and the IPMI read of
+    `discover_crate_async`. The slot number and backplane-present come from
+    GPIO and are safe.
+  - While fpga_master runs, it is the reader: `get_arm_metrics_async` reads
+    the backplane every 10 s through the first board of each crate in its
+    array. Nothing else may touch the backplane then: not the crate
+    watchdog, firmware-test telemetry (`conftest.py`), QC or ad-hoc scripts,
+    nor a second fpga_master stack on the same crate (two single-board
+    stacks are two readers).
+  - Two clients on the same ARM are harmless.
+  - Evidence: SN0531's (slot 8) ARM hung on 2026-11-27 with fpga_master
+    reading the backplane through slot 8 and the watchdog through slot 1.
+    Reproduced on bench crate SN030 on 2026-12-03 (2.2 min with that
+    pattern; clean with one reader). The report is
+    `ai_reports/2026-12-03_reply_to_frost.md`, which is local and gitignored.
 - Boards given by IP without a known crate go through
   `FPGAArray.init()`'s `discover_crate_async` gather, where all 16 ARMs read
-  the backplane IPMI at once. On SN012 that call ended in "Server
-  disconnected" twice, killing the Tuber servers of 2 and then 12 ARMs (only
-  a power cycle recovers them); reading it one board at a time was harmless.
-  `DEFAULT_HWM` therefore names the crate and attaches every board to it
-  (`MGK7BP16 012:0 MGK7MB 10.10.2.0:1:0 ...`), which skips that step. Do not
-  drop the crate or the `:0` crate fields from it.
+  the backplane IPMI at once: the same mechanism with 16 readers. On SN012
+  that call ended in "Server disconnected" twice, killing the Tuber servers of
+  2 and then 12 ARMs (only a power cycle recovers them); reading it one board
+  at a time was harmless. `DEFAULT_HWM` therefore names the crate and
+  attaches every board to it (`MGK7BP16 012:0 MGK7MB 10.10.2.0:1:0 ...`),
+  which skips that step. Do not drop the crate or the `:0` crate fields from
+  it.
 - `deployment_scripts/ps_power_*.py` stay stdlib-only (system `python3`);
   the crate scripts (`crate_start_shuffle256.py`, `crate_watchdog.py`)
   re-exec themselves under the repo `.venv` via `crate_common.ensure_venv()`.
 - `crate_watchdog.py` reads only the ARMs (Tuber `MB_FPGA_DIE`) and opens
   the array with no `mode` (init 0). Keep it that way: opening the FPGA link
-  writes networking/GPIO/reset registers on a live crate. Tuber calls have no
+  writes networking/GPIO/reset registers on a live crate. It must never read
+  backplane sensors (one backplane reader per crate, above). frost's copy,
+  `fw_test_results/crate012_20261016/tools/crate_watchdog.py`, stopped doing
+  so on 2026-12-04; its backplane CSV columns are kept but empty. Tuber calls have no
   timeout (a hung ARM blocks for aiohttp's 300 s default), so every poll is
   wrapped in `asyncio.wait_for`.
 
