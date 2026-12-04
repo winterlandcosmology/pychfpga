@@ -1011,6 +1011,9 @@ class FPGAArray(object):
             self.logger.debug(f'    {mb}(hostname={mb.hostname}, serial={mb.serial}, slot={mb.slot})')
 
         if discover_crate:
+            # On ICE crates this gather makes every listed ARM read the backplane IPMI at
+            # once, which can hang ARMs (one backplane I2C reader per crate, AGENTS.md,
+            # Deployment scripts). Name the crate in the hwm to skip it.
             # select boards that do not have a crate, or ones that have a generic crate (no part number)
             mb_without_crate = [mb for mb in motherboards if mb.hostname and (not mb.crate or not mb.crate.part_number)]
             if mb_without_crate:

@@ -674,6 +674,10 @@ class IceBoard(Motherboard, TuberIceBoardBase):
 
         Note: an 'info' dict is also created but is not returned as the metrics is sufficient for now.
 
+        Warning: these are backplane I2C reads. Only one ARM per ICE crate may read the
+        backplane at a time; two concurrent readers can hang an ARM until the crate is
+        power-cycled (AGENTS.md, Deployment scripts, "one backplane I2C reader per crate").
+
         """
 
         info = dict()

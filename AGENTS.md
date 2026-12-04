@@ -145,7 +145,7 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
     reading the backplane through slot 8 and the watchdog through slot 1.
     Reproduced on bench crate SN030 on 2026-12-03 (2.2 min with that
     pattern; clean with one reader). The report is
-    `ai_reports/2026-12-03_reply_to_frost.md`, which is local and gitignored.
+    `/storage/crate012/ai_reports/2026-12-03_reply_to_frost.md` on frost (not in the repo).
 - Boards given by IP without a known crate go through
   `FPGAArray.init()`'s `discover_crate_async` gather, where all 16 ARMs read
   the backplane IPMI at once: the same mechanism with 16 readers. On SN012

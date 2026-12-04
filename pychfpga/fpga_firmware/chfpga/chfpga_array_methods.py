@@ -2978,7 +2978,9 @@ class chFPGAArrayMethods(ArrayMethods):
             A :class:`Metrics` object.
         """
 
-        # Crate metrics
+        # Crate metrics. On ICE crates this makes fpga_master the crate's one
+        # backplane I2C reader: nothing else may read the backplane while it runs,
+        # or an ARM can hang (AGENTS.md, Deployment scripts). CRS is not affected.
         self.logger.debug(f'{self.fpga_array!r}: Getting Motherboard backplane hardware metrics')
         for cr in self.ic:
             slot, mb = list(cr.slot.items())[0]

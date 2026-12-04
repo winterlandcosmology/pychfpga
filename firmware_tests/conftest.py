@@ -97,6 +97,10 @@ TELEMETRY_DIR = Path(__file__).resolve().parent.parent / 'fw_test_results'
 # the SFP cage and so the best available proxy for SFP module temperature -
 # the modules themselves expose no I2C/DOM path on this board.
 MB_SENSOR_NAMES = ('MB_FPGA_DIE', 'MB_FPGA', 'MB_ARM', 'MB_PHY', 'MB_POWER')
+# Backplane I2C reads (through boards[0]). Safe only as the crate's one backplane
+# reader: never run the crate tests while fpga_master (or anything else reading the
+# backplane) runs on that crate, or an ARM can hang (AGENTS.md, Deployment scripts;
+# ICE only, CRS is not affected).
 BP_SENSOR_NAMES = ('BP_SLOT1', 'BP_SLOT16')
 
 
