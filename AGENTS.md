@@ -197,7 +197,18 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   The array-wide sync is `ca.sync(max_sync_time_difference=...)`; pass the
   limit explicitly (the provider-attribute fallback in
   chfpga_array_methods.sync is fixed but don't rely on it).
-- sep24 bitstream (`chfpga_ice_ct_pbg_sep24.bit`, the ICE default): the 8
+- Corner-turn bitstreams, sep24 and later. The ICE default since 2026-12-04
+  is `chfpga_ice_ct_2026_12_03.bit`, the first build whose per-bin data-flags
+  words carry the scaler (4-bit requantization) overflow flags. In shuffle256,
+  data-flags word L of a bin holds inputs 32L..32L+31: bit c is source slot
+  2L+1, channel c; bit 16+c is slot 2L+2. Earlier builds (`..._pbg_sep24.bit`
+  and before) truncate the channelizer TUSER and sample stale constants, so
+  their data-flags words are ~all zero. Verified on crate 012 on 2026-12-04:
+  a per-board/channel/bin scaler-overflow pattern reached the data-flags words
+  bit-exactly on all 16 slots (lanes 0 and 7), and the staged
+  `ct_shuffle256_test.py` run (health, alignment, geometry, byte-exact corner
+  turn, frame flags) passed unchanged. The facts below hold for sep24 and the
+  12-03 build: the 8
   corner-turn output lanes emit on per-lane strobes and legitimately leave up
   to ~230 ns apart - associate packets across lanes by header timestamp,
   never by simultaneous arrival. The packet-flags trailer is a real error
