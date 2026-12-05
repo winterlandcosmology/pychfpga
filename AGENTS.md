@@ -45,6 +45,12 @@ concise.
   use atomic commits with descriptive messages in the `type(scope): summary`
   style; bug fixes go in separate commits explaining both cause and solution.
 - Store durable repo knowledge in this file, not in custom side files.
+- **Temporary test changes stay untracked by default.** Scripts, config
+  copies (e.g. a `bitfile` override), helper tools and result files written
+  for a verification run stay out of git unless the user asks to track them;
+  keep them in the working tree or the crate's `/storage` folder. Commits
+  carry only the lasting change (a new default, a fix, a retained test),
+  never the scaffolding used to verify it.
 
 ## Multi-platform rule
 
