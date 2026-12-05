@@ -277,10 +277,12 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
 
 ## ICE corr16 correlator (UCORR)
 
-- Default corr16 bitstream is `chfpga_ice_corr16_2026_11_20.bit` (since
-  2026-11-20; adds the saturation flags, below). It superseded
-  `chfpga_ice_corr16_2026_11_18.bit` (readout fix, no flags), which was removed
-  from the repo. Earlier corr16 builds (`chfpga_ice_corr16_pbg_jun16.bit` and
+- Default corr16 bitstream is `chfpga_ice_corr16_2026_12_04.bit` (since
+  2026-12-05): the 2026-11-20 build (saturation flags, below) plus the ARP
+  fix (control-link outages, below). It superseded
+  `chfpga_ice_corr16_2026_11_20.bit`, which superseded
+  `chfpga_ice_corr16_2026_11_18.bit` (readout fix, no flags); both were
+  removed from the repo. Earlier corr16 builds (`chfpga_ice_corr16_pbg_jun16.bit` and
   before) have a UCMAC44_ARRAY readout fault: every bin except the readout
   bin holds only what accumulated between the bank switch and its readout
   (a ramp across the band, ~10% of the true power, independent of the
@@ -305,17 +307,21 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   for lack of an external ADC signal. The jfc/merge-vb-ct
   `test_sat_detection` (FFT-bypassed buffer injection) does not set up its
   stimulus correctly on ICE on this branch, so it cannot judge the flags.
-- Control-link outages (crate 012 slot 8, 2026-11-20 to 25): about every
-  2.5 h the FPGA's UDP control replies arrive with the wrong first byte for
-  ~35 s, mostly 0xCF (the UCORR cookie, 1555 of 1874), at the right reply
-  length. The FPGA's outgoing UDP path is mis-framing (data bytes in control
-  replies); it is digital, not the SFP (no CRC loss, no temperature link).
-  fpga_master recovers with `clear_fpga_udp_errors` (SFP switch + UDP stack
-  reset). Suspected RTL: `udp_mac_tx` sends by frame-FIFO length without
-  checking TLAST, and `bsb_master` ignores TX back-pressure. The recovery
-  logs register 19 (sticky tx/rx_overflow, bits 17/16) before the reset and
-  "Invalid sequence number" messages carry the reply's first bytes: check
-  those at the next outage before chasing the firmware.
+- Control-link outages (fixed in the 2026-12-04 corr16 and ct builds). On
+  earlier builds, about every 4.5 h the FPGA's UDP control replies arrived
+  with the wrong first byte for ~35 s, mostly 0xCF (UCORR data bytes), at the
+  right reply length, until a UDP-stack reset. Cause, confirmed on crate 012
+  slot 8 on 2026-12-04: an ARP request for the FPGA's IP arriving while it
+  streams pre-empts a frame in `udp_mac_tx`, which sends by frame-FIFO length
+  without checking TLAST, so the TX stream stays offset. Each request had a
+  ~0.2 % chance; the host kernel's own ~1.6 ARP requests/min explain the
+  production rate (~0.2 outages/h). Reproducer: broadcast ARP who-has at
+  50/s, which failed the old build within ~10 s. The 12-04 corr16 build gave
+  0 outages in 90 000 requests at 50-200/s (2026-12-05; report
+  `/storage/crate012/arp_fix_test_20261205/RESULTS.md` on frost).
+  fpga_master still recovers any outage with `clear_fpga_udp_errors` (SFP
+  switch + UDP stack reset), logging register 19 before the reset and the
+  reply's first bytes in "Invalid sequence number" messages.
 - raw_acq UCORR receiver hardening (after an 18 h loss, 2026-11-24): three
   mis-framed packets that started with 0xCF carried timestamps more than
   18 h ahead, took 3 of the 4 assembly rows, and every record kept only its
