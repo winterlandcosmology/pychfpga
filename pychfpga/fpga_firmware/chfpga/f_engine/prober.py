@@ -11,7 +11,6 @@ PROBER.py module
 
 # Standard library packages
 import logging
-import numpy as np
 import socket
 
 from ..mmi import MMI, BitField, CONTROL, STATUS
@@ -53,7 +52,10 @@ class PROBER(MMI):
 
     TRIG_CTR = BitField(STATUS, 0x01, 0, width=8, doc="Number of frames")
 
-    DATA_BUFFER_CAPACITY = 3 # Number of full frames that can fit in the FIFOs.
+    DATA_BUFFER_CAPACITY = 4 # Number of full frames that fit in the data FIFO (2048 32-bit words, prober.vhd); informational
+    # Time to send one capture packet: 2058 bytes at 1 byte/clock + the 255-clock inter-packet
+    # wait + a few state clocks, at 125 MHz (bsb_master.vhd)
+    PACKET_SEND_TIME = 2316 / 125e6
 
     def __init__(self,  *, router, router_port, instance_number, state):
         self.logger = logging.getLogger(__name__)
@@ -134,11 +136,12 @@ class PROBER(MMI):
         delay_increment = 65536 / 125e6 # 0x10000 / 125 MHz
         delay_in_seconds = delay_increment * send_delay # Data transmission of new frames is held off by this amount
         period_in_seconds = self.fpga.FRAME_PERIOD * burst_period
-        min_period = int(delay_in_seconds / self.fpga.FRAME_PERIOD / frames_per_burst)
-        min_period_in_seconds = min_period * self.fpga.FRAME_PERIOD
-        buffered_packets = frames_per_burst * np.ceil(delay_in_seconds / period_in_seconds)
-        if buffered_packets > self.DATA_BUFFER_CAPACITY:
-            raise RuntimeError(f'Capture send delay of {delay_in_seconds:.3f} s in combination with the capture period of {period_in_seconds:.3f} s will cause up to {int(buffered_packets)} packets to be buffered, wich exceed the capture buffer capability of {int(self.DATA_BUFFER_CAPACITY)} frames. Minimum period for the current send delay is {int(min_period)} frames ({min_period_in_seconds * 1000:.3f} ms)')
+        # A burst is captured only after the previous one has been sent (the firmware skips it
+        # otherwise), so the delayed send must finish within the period. Lower bound: this
+        # prober's own packets only (the board interleaves all channels; see start_data_capture).
+        send_time = self.PACKET_SEND_TIME * frames_per_burst
+        if send_delay and delay_in_seconds + send_time >= period_in_seconds:
+            raise RuntimeError(f'Capture send delay of {delay_in_seconds * 1000:.3f} ms plus the {send_time * 1000:.3f} ms needed to send the burst does not fit in the capture period of {period_in_seconds * 1000:.3f} ms: the firmware would skip bursts. Reduce the send delay or lengthen the period.')
 
         self.BURST_LENGTH = frames_per_burst - 1 # BURST_LENGTH actually specifies the number of additional frames in the firmware
         self.set_burst_period(burst_period, burst_period)

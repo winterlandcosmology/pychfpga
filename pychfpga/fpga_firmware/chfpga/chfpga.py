@@ -3757,17 +3757,20 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             if frames_per_burst > 4:
                 raise ValueError(
                     "frames_per_burst must be between one and four for PROBER")
-            valid_sources = self.chan[channels[0]].PROBER.DATA_SOURCE_TABLE
+            prober = self.chan[channels[0]].PROBER
+            valid_sources = prober.DATA_SOURCE_TABLE
             burst_period_in_frames = max(
                 burst_period_in_frames, frames_per_burst)
-            if (
-                    frames_per_burst * np.ceil(
-                        send_delay * 65536 / 125e6
-                        / (self.FRAME_PERIOD * burst_period_in_frames))
-                    > self.chan[channels[0]].PROBER.DATA_BUFFER_CAPACITY):
+            # The board sends every channel's burst after the delay; the next burst is captured
+            # only once they are all sent (the firmware skips it otherwise).
+            delay_s = send_delay * 65536 / 125e6
+            send_s = len(channels) * frames_per_burst * prober.PACKET_SEND_TIME
+            period_s = self.FRAME_PERIOD * burst_period_in_frames
+            if send_delay and delay_s + send_s >= period_s:
                 raise ValueError(
-                    "Capture send delay and period exceed the PROBER "
-                    "capture-buffer capacity")
+                    f"Capture send delay of {delay_s * 1000:.3f} ms plus {send_s * 1000:.3f} ms "
+                    f"to send the burst of {len(channels)} channels exceeds the capture period of "
+                    f"{period_s * 1000:.3f} ms: the PROBER would skip bursts")
         elif self.CAPTURE_TYPE == "UCAP":
             expected_channels = {0: 8, 1: 4, 2: 2, 3: 1}[mode]
             if len(channels) != expected_channels:

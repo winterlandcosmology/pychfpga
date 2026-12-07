@@ -84,7 +84,7 @@ class _CaptureTestLogger:
 
 
 class _CaptureTestProber:
-    DATA_BUFFER_CAPACITY = 3
+    PACKET_SEND_TIME = 2316 / 125e6
     DATA_SOURCE_TABLE = {
         "adc": 0,
         "funcgen": 0,
@@ -224,6 +224,60 @@ def test_start_rejects_invalid_capture_geometry_before_writes():
 
     assert board.trig is None
     assert board.receiver_config_updates == 0
+
+
+def test_prober_send_delay_with_four_frame_bursts_is_accepted():
+    """Staggered sends (tmux_factor > 0) with the 4-frame gain bursts: the old 3-frame
+    buffer model refused any nonzero delay; the burst only has to be sent within the period."""
+    board = _CaptureTestBoard("PROBER")
+
+    board.start_data_capture(
+        period=0.1, frames_per_burst=4, send_delay=45, source="funcgen", verbose=0)
+
+    assert all(ch.PROBER.capture_config["send_delay"] == 45 for ch in board.chan.values())
+    assert board.trig == 1
+
+
+def test_prober_send_delay_beyond_the_period_is_rejected_before_writes():
+    board = _CaptureTestBoard("PROBER")
+
+    # 45 x 0.524 ms = 23.6 ms of delay does not fit a 20 ms period
+    with pytest.raises(ValueError, match="exceeds the capture period"):
+        board.start_data_capture(
+            period=0.02, frames_per_burst=4, send_delay=45, source="funcgen", verbose=0)
+
+    assert board.trig is None
+    assert board.receiver_config_updates == 0
+
+
+def test_prober_send_time_of_all_channels_counts_against_the_period():
+    board = _CaptureTestBoard("PROBER")
+
+    # 38 x 0.524 ms = 19.92 ms fits a 20 ms period alone, not with 2 channels x 4 packets to send
+    with pytest.raises(ValueError, match="to send the burst of 2 channels"):
+        board.start_data_capture(
+            period=0.02, frames_per_burst=4, send_delay=38, source="funcgen", verbose=0)
+
+    assert board.trig is None
+
+
+def test_prober_without_send_delay_accepts_short_periods():
+    board = _CaptureTestBoard("PROBER")
+
+    board.start_data_capture(
+        period=0.004, frames_per_burst=4, send_delay=0, source="funcgen", verbose=0)
+
+    assert board.trig == 1
+
+
+def test_prober_config_capture_rejects_a_send_delay_beyond_the_period():
+    from pychfpga.fpga_firmware.chfpga.f_engine.prober import PROBER
+    prober = object.__new__(PROBER)
+    prober.fpga = SimpleNamespace(FRAME_PERIOD=2.56e-6)
+
+    # 1000 frames = 2.56 ms period against a 23.6 ms delay; raises before any register write
+    with pytest.raises(RuntimeError, match="does not fit in the capture period"):
+        prober.config_capture(frames_per_burst=4, burst_period=1000, send_delay=45)
 
 
 def test_configuration_failure_restores_channelizer_reset():
