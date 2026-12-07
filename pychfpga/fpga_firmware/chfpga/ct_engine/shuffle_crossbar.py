@@ -153,6 +153,19 @@ class ShuffleCrossbar(MMI):
         for bs in self.BIN_SEL:
             bs.FOUR_BITS = is_four_bits
 
+    def set_offset_binary_encoding(self, offset):
+        """ Sets the offset-binary flag of the packet headers built by this crossbar.
+
+        The flag only labels the data in the header ENCODING field; the encoding itself is applied
+        by the channelizer SCALERs (see `chFPGA.set_offset_binary_encoding`).
+
+        Parameters:
+
+            offset (bool): True if the data is offset-binary encoded, False for 2's complement.
+        """
+        for bs in self.BIN_SEL:
+            bs.USE_OFFSET_BINARY = int(bool(offset))
+
     def get_data_width(self):
         """
         Returns number of bits used by the crossbar.

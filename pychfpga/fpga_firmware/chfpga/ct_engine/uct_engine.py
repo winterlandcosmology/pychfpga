@@ -196,6 +196,11 @@ class UCTEngine(MMIRouter):
     def get_data_width(self):
         return 4
 
+    def set_offset_binary_encoding(self, offset):
+        """ The UCT packet header has no encoding field, so there is no flag to update. The
+        encoding itself is applied by the channelizer SCALERs."""
+        pass
+
     def set_frames_per_packet(self, frames):
         if frames != 1:
             self.logger.warn(f'{self!r}: CT engine only outputs 1 frame per packet. {frames} frames/packet are not supported.')

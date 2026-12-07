@@ -1091,6 +1091,9 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             self.set_offset_binary_encoding(self.CORR.REQUIRES_OFFSET_BINARY_ENCODING)
         else:
             self.logger.debug(f'{self!r}: There are no FPGA correlators in this firmware build')
+            # Apply the encoding the SCALERs were initialized with to the whole data path, so the
+            # corner-turn packet headers describe the data from the start.
+            self.set_offset_binary_encoding(bool(self.chan[self.default_channels[0]].SCALER.USE_OFFSET_BINARY))
 
 
 
@@ -4908,6 +4911,11 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         Set the output to be encoded in offset binary instead of 2's complement
         if sync is true, perform a sync afterward.  Necessary for data to continue flowing
 
+        The corner-turn packet headers (ENCODING offset-binary flag of every crossbar stage) are
+        updated to match. Their flag covers all inputs, so a call that would leave the channels
+        with mixed encodings is rejected before any write. With the scaler bypassed, the firmware
+        applies no offset encoding whatever this setting is.
+
         Parameters:
             channels (list of int): List of channels to which the command is applied
 
@@ -4922,9 +4930,24 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
         if not isinstance(channels, list):
             raise ValueError("Channels must be a list")
+
+        # The corner-turn header carries one encoding flag for all inputs: reject a call that
+        # would leave the channelizers with mixed encodings, before any write.
+        mismatched = [ch for ch in self.default_channels
+                      if ch not in channels and bool(self.chan[ch].SCALER.USE_OFFSET_BINARY) != bool(offset)]
+        if mismatched:
+            raise ValueError(
+                f'Setting offset binary encoding to {bool(offset)} on channels {channels} would leave '
+                f'channels {mismatched} with the other encoding. The corner-turn packet header has a '
+                f'single encoding flag for all inputs: set all channels to the same encoding.')
+
         # Set the scaler to use offset binary
         for channel in channels:
             self.chan[channel].SCALER.set_offset_binary_encoding(offset)
+
+        # Label the corner-turn packet headers with the new encoding
+        if self.CT:
+            self.CT.set_offset_binary_encoding(offset)
 
     def set_send_flags(self, send_flags=True, crossbar_outputs=None, sync=True):
         """

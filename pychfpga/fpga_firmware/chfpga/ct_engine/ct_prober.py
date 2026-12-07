@@ -143,10 +143,11 @@ class CTProber(PROBER):
             bin-selector registers instead. The data encoding fields
             (four_bits, use_offset_binary) and send_flags always come from
             CB1: the equivalent CB3 registers only populate the outgoing
-            header and are never programmed by init_crossbars. The 4-word CT
-            header carried inside every captured packet remains readable
-            with read_raw_frames(..., format='32'), but its bins/channels
-            fields are likewise unprogrammed (zero) at CB3.
+            header, and set_data_width/set_offset_binary_encoding keep them
+            equal to CB1's. The 4-word CT header carried inside every
+            captured packet remains readable with read_raw_frames(...,
+            format='32'), but its bins/channels fields are unprogrammed
+            (zero) at CB3.
         """
         if lane is None:
             lane = int(self.LANE_SEL)

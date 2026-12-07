@@ -31,6 +31,11 @@ class WiredCrossbar(MMI):
     def get_data_width(self):
         return 4
 
+    def set_offset_binary_encoding(self, offset):
+        """ The wired crossbar feeds the internal correlator and builds no packet header, so there
+        is no encoding flag to update."""
+        pass
+
     def set_frames_per_packet(self, frames):
         if not 0 < frames < 5:
             self.logger.warning(f'{self!r}: CT engine only supports packaging from 1 to 4 frame per packet. {frames} frames are not supported')
@@ -136,6 +141,15 @@ class BCTEngine(MMIRouter):
         for crossbar in (self.CROSSBAR, self.CROSSBAR2, self.CROSSBAR3):
             if crossbar:
                 crossbar.set_data_width(width)
+
+    def set_offset_binary_encoding(self, offset):
+        """ Sets the offset-binary flag of the packet headers built by every crossbar stage.
+
+        The flag only labels the data; the encoding itself is applied by the channelizer SCALERs.
+        """
+        for crossbar in (self.CROSSBAR, self.CROSSBAR2, self.CROSSBAR3):
+            if crossbar:
+                crossbar.set_offset_binary_encoding(offset)
 
     def get_data_width(self):
         return self.CROSSBAR.get_data_width()
