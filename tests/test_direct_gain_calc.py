@@ -68,6 +68,8 @@ class _FakeScaler:
 
 
 class _FakeProber:
+    PACKET_SEND_TIME = 2316 / 125e6
+
     def __init__(self, reset=0):
         self.reset_writes = []
         self._reset = int(reset)
@@ -134,6 +136,7 @@ class _FakeUCAP:
 
 
 class _FakeFPGA:
+    FRAME_PERIOD = 2.56e-6
     _PLATFORM_ID_MGK7MB_REV0 = 2
     _PLATFORM_ID_MGK7MB_REV2 = 3
     _PLATFORM_ID_CRS = 5
@@ -303,6 +306,7 @@ def _fake_master(ib, server=None):
             compute_gains=State(
                 data_capture=State(capture_rate=0),
             ),
+            raw_data_capture=State(capture_rate=23),
             sync_params=State(enable=False),
         ),
     )

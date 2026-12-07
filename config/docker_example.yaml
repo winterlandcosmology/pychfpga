@@ -233,7 +233,7 @@ def: &default  # defaults, referenced below
             capture_source: 'adc' # initial source. Can be changed dynamically during operations
             baseline_capture_rate: 1  # In frames/s. 0 = disable data capture. (will prevent raw_acq from getting any data)
             capture_rate: 23
-            tmux_factor: 4 # factor to apply to the slot number set the send delay
+            tmux_factor: 4 # send delay = tmux_factor x the board position within its raw_acq server (x 0.524 ms)
             scaler_cap_data_type: 0
             frames_per_burst: 1
 

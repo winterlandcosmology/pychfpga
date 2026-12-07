@@ -341,6 +341,7 @@ class _FakeReceiverConfig:
 
 
 class _FakeBoard:
+    FRAME_PERIOD = 2.56e-6
     BSB_TRANSPORT_UDP = "udp"
     BSB_TRANSPORT_TCPIPE = "tcpipe"
     _PLATFORM_ID_MGK7MB_REV0 = 2
@@ -364,9 +365,10 @@ class _FakeBoard:
         self.set_scaler_eight_bit_calls = []
         self.calls = []
         # channel 0 in 4-bit mode, channel 1 in 8-bit mode
+        prober = SimpleNamespace(PACKET_SEND_TIME=2316 / 125e6)
         self.chan = {
-            0: SimpleNamespace(SCALER=SimpleNamespace(FOUR_BITS=1)),
-            1: SimpleNamespace(SCALER=SimpleNamespace(FOUR_BITS=0)),
+            0: SimpleNamespace(SCALER=SimpleNamespace(FOUR_BITS=1), PROBER=prober),
+            1: SimpleNamespace(SCALER=SimpleNamespace(FOUR_BITS=0), PROBER=prober),
         }
 
     def set_scaler_eight_bit(self, scaler_eight_bit, prober_user_flags=None, channels=None):
@@ -1153,3 +1155,124 @@ def test_raw_acq_rejects_boards_with_different_decoder_geometry_before_start(mon
         _start_crate(monkeypatch, boards)
 
     assert _FakeRawAcqClient.start_calls == []
+
+
+_STAGGERED_GAIN_PROFILE = dict(_PROBER_GAIN_PROFILE, capture_rate=13, tmux_factor=3)
+
+
+class _FakeSlotFilteredFPGAs(_FakeCrateFPGAs):
+    @property
+    def ib(self):
+        return self.boards
+
+    def get_iceboards(self, sources):
+        slots = {src["slot"] for src in sources}
+        return [b for b in self.boards if "*" in slots or b.slot in slots]
+
+
+def _start_staggered(monkeypatch, boards, servers=None, profile=_STAGGERED_GAIN_PROFILE, normal_rate=23):
+    for b in boards:
+        b.FRAME_PERIOD = 2.56e-6
+    _FakeRawAcqClient.start_calls = []
+    _FakeRawAcqClient.target_addr = [
+        ((b.hostname, b.port), ("10.0.0.1", 54322, "aa:bb:cc:dd:ee:ff")) for b in boards]
+    monkeypatch.setattr(fpga_master_mod, "RawAcqAsyncRESTClient", _FakeRawAcqClient)
+    fm = _master_with_board(boards[0])
+    fm.config.fpga.raw_data_capture.capture_rate = normal_rate
+    if servers:
+        fm.config.raw_acq.servers = NameSpace({
+            name: {"hostname": "localhost", "port": 54322 + i,
+                   "receiver_ports": [{"port": "myport", "sources": [{"crate": 0, "slot": s} for s in slots]}]}
+            for i, (name, slots) in enumerate(servers.items())})
+    fm.fpgas = _FakeSlotFilteredFPGAs(boards)
+    asyncio.run(fm.start_raw_acq_servers(initial_capture_config=NameSpace(profile), gain_capture=True))
+    return fm
+
+
+def test_send_delay_follows_board_position_within_its_raw_acq_server(monkeypatch):
+    """Boards of one receiver are staggered by position, not slot (slots 2, 5, 9 -> 0, 3, 6)."""
+    boards = [_FakeCrateBoard(slot) for slot in (2, 5, 9)]
+
+    _start_staggered(monkeypatch, boards)
+
+    assert [b.start_data_capture_calls[0]["send_delay"] for b in boards] == [0, 3, 6]
+
+
+def test_each_raw_acq_server_staggers_its_own_boards(monkeypatch):
+    """Two receivers (e.g. one per crate): each one's boards start again at delay 0."""
+    boards = [_FakeCrateBoard(slot) for slot in range(4)]
+
+    _start_staggered(monkeypatch, boards, servers={"raw_acq0": [0, 1], "raw_acq1": [2, 3]})
+
+    assert [b.start_data_capture_calls[0]["send_delay"] for b in boards] == [0, 3, 0, 3]
+
+
+def test_staggered_sends_longer_than_the_capture_interval_are_rejected_before_writes(monkeypatch):
+    # 16 boards x tmux 3: 23.6 ms of delay + the last burst, against 21 ms between captures at rate 12
+    boards = [_FakeCrateBoard(slot) for slot in range(16)]
+
+    with pytest.raises(ValueError, match="late boards would skip captures"):
+        _start_staggered(monkeypatch, boards, profile=dict(_STAGGERED_GAIN_PROFILE, capture_rate=12))
+
+    assert all(not b.start_data_capture_calls for b in boards)
+
+
+def test_runtime_capture_rate_must_fit_the_staggered_sends(monkeypatch):
+    boards = [_FakeCrateBoard(slot) for slot in range(16)]
+    fm = _start_staggered(monkeypatch, boards)  # rate 13 fits (41.9 ms)
+    for b in boards:
+        b.set_data_capture_calls.clear()
+
+    with pytest.raises(ValueError, match="late boards would skip captures"):
+        asyncio.run(fm.set_fpga_data_capture(capture_rate=12, source="scaler"))
+    assert all(not b.set_data_capture_calls for b in boards)
+
+    asyncio.run(fm.set_fpga_data_capture(capture_rate=23, source="adc"))
+    assert all(b.set_data_capture_calls == [([0, 1], "adc", 23)] for b in boards)
+
+
+def test_gain_profile_spread_must_also_fit_the_normal_capture_rate(monkeypatch):
+    """PROBER keeps the gain geometry for normal capture: rate 12 there is checked at startup."""
+    boards = [_FakeCrateBoard(slot) for slot in range(16)]
+
+    with pytest.raises(ValueError, match="largest tmux_factor that fits is 2"):
+        _start_staggered(monkeypatch, boards, normal_rate=12)
+
+    assert all(not b.start_data_capture_calls for b in boards)
+
+
+def test_staggered_sends_must_fit_the_primary_period(monkeypatch):
+    # 50 Hz baseline = 20 ms between captures, shorter than the 41.9 ms sub-period at rate 13
+    boards = [_FakeCrateBoard(slot) for slot in range(16)]
+
+    with pytest.raises(ValueError, match="late boards would skip captures"):
+        _start_staggered(monkeypatch, boards,
+                         profile=dict(_STAGGERED_GAIN_PROFILE, baseline_capture_rate=50))
+
+
+def test_send_delay_without_raw_acq_follows_array_position():
+    boards = [_FakeCrateBoard(slot) for slot in (2, 5, 9)]
+    for b in boards:
+        b.FRAME_PERIOD = 2.56e-6
+    fm = _master_with_board(boards[0])
+    fm.fpgas = _FakeSlotFilteredFPGAs(boards)
+
+    asyncio.run(fm.start_fpga_raw_data_transmission(
+        capture_config=NameSpace(_STAGGERED_GAIN_PROFILE), gain_capture=True, push_decoder=False))
+
+    assert [b.start_data_capture_calls[0]["send_delay"] for b in boards] == [0, 3, 6]
+
+
+def test_single_board_burst_longer_than_the_capture_interval_is_explained():
+    """With one board there is no stagger to reduce: say so instead of suggesting a tmux_factor."""
+    boards = [_FakeCrateBoard(0)]
+    for b in boards:
+        b.FRAME_PERIOD = 2.56e-6
+    fm = _master_with_board(boards[0])
+    fm.fpgas = _FakeSlotFilteredFPGAs(boards)
+
+    # rate 0 = 5.12 us between captures, shorter than one 2-channel 4-frame burst
+    with pytest.raises(ValueError, match="One board alone needs"):
+        asyncio.run(fm.start_fpga_raw_data_transmission(
+            capture_config=NameSpace(dict(_STAGGERED_GAIN_PROFILE, capture_rate=0)),
+            gain_capture=True, push_decoder=False))

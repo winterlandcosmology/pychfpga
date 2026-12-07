@@ -492,6 +492,13 @@ class FPGAMaster(object):
         period = (
             1.0 / baseline_capture_rate
             if baseline_capture_rate else 0)
+        # Sends are staggered by the board's position within its raw_acq server: the boards
+        # of one server share its receive link, whichever crate and slot they are in.
+        positions = {
+            ib: i for ibs in getattr(self, 'raw_acq_ibs', {}).values()
+            for i, ib in enumerate(ibs)} or {ib: i for i, ib in enumerate(iceboards)}
+        send_spread = 0  # time for the last-delayed PROBER board to finish sending its burst
+        board_send_time = prober_frame_period = 0
         resolved_captures = []
         for ib in iceboards:
             fpga = getattr(ib, 'fpga', ib)
@@ -516,11 +523,14 @@ class FPGAMaster(object):
                 raise RuntimeError(
                     f'Unsupported capture engine {fpga.CAPTURE_TYPE!r}')
             ucap_output = profile.get('ucap_output', 'corr')
-            _, slot = ib.get_id(default_crate=0, default_slot=0)
-            send_delay = capture_tmux_factor * int(slot)
+            send_delay = capture_tmux_factor * positions[ib]
             if send_delay > 0xffff:
                 raise ValueError(
                     f'Raw capture send delay {send_delay} exceeds 65535')
+            if fpga.CAPTURE_TYPE == 'PROBER':
+                board_send_time = len(channels) * frames_per_burst * fpga.chan[channels[0]].PROBER.PACKET_SEND_TIME
+                send_spread = max(send_spread, send_delay * 65536 / 125e6 + board_send_time)
+                prober_frame_period = fpga.FRAME_PERIOD
             frame_period = getattr(fpga, 'FRAME_PERIOD', None)
             if period and frame_period:
                 burst_frames = max(int(period / frame_period), 1)
@@ -531,6 +541,20 @@ class FPGAMaster(object):
                         'primary-period register')
             resolved_captures.append((
                 ib, fpga, channels, source, ucap_output, send_delay))
+        # The staggered sends must end before the next capture. The PROBER keeps this geometry
+        # when only the source and capture_rate change, so the gain profile must also fit the
+        # normal profile's capture_rate. set_fpga_data_capture() checks later rate changes.
+        rates = [capture_sub_period] + ([int(self.config.fpga.raw_data_capture.capture_rate)] if gain_capture else [])
+        interval = min([2 ** (rate + 1) * prober_frame_period for rate in rates] + [period or float('inf')])
+        if send_spread and send_spread >= interval:
+            max_tmux = int((interval - board_send_time) / (65536 / 125e6) / max(max(positions.values()), 1))
+            raise ValueError(
+                f'Staggered raw capture sends (tmux_factor={capture_tmux_factor}) take '
+                f'{send_spread * 1000:.1f} ms, longer than the {interval * 1000:.1f} ms between '
+                f'captures (capture_rate {rates}, period {period} s): the late boards would skip '
+                + (f'captures. The largest tmux_factor that fits is {max_tmux}.' if interval > board_send_time else
+                   f'captures. One board alone needs {board_send_time * 1000:.1f} ms: raise capture_rate.'))
+        self._raw_capture_send_spread = send_spread
 
         # Hardware configuration
         for ib, fpga, channels, source, ucap_output, send_delay in (
@@ -633,6 +657,14 @@ class FPGAMaster(object):
             if fpga.CAPTURE_TYPE not in ('PROBER', 'UCAP'):
                 raise RuntimeError(
                     f'Unsupported capture engine {fpga.CAPTURE_TYPE!r}')
+        # The staggered sends programmed by start_fpga_raw_data_transmission() must fit
+        send_spread = getattr(self, '_raw_capture_send_spread', 0)
+        if send_spread and send_spread >= 2 ** (capture_rate + 1) * fpga.FRAME_PERIOD:
+            raise ValueError(
+                f'capture_rate={capture_rate} captures every '
+                f'{2 ** (capture_rate + 1) * fpga.FRAME_PERIOD * 1000:.1f} ms, but the staggered '
+                f'raw capture sends take {send_spread * 1000:.1f} ms: the late boards would '
+                f'skip captures. Use a larger capture_rate or a smaller tmux_factor.')
 
         # Hardware configuration
         for ib, channels in ib_chans:
