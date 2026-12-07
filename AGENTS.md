@@ -50,7 +50,8 @@ concise.
   for a verification run stay out of git unless the user asks to track them;
   keep them in the working tree or the crate's `/storage` folder. Commits
   carry only the lasting change (a new default, a fix, a retained test),
-  never the scaffolding used to verify it.
+  never the scaffolding used to verify it. Investigation code and reports go
+  under `ai_reports/<topic>/` (gitignored); never `git add` them unasked.
 
 ## Multi-platform rule
 
