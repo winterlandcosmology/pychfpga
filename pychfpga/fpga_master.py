@@ -282,6 +282,14 @@ class FPGAMaster(object):
                     self.raw_acq_stream_ids[server_name].extend(ib.get_stream_ids())
 
         if initial_capture_config is not None:
+            # Until raw_acq returns the real data targets (set below), send the capture data of
+            # the UDP boards to the host's discard port. A freshly programmed FPGA has data port 0,
+            # which means 'the source port of the last control packet + 1': often another
+            # board's control socket, whose MMI then reads capture packets and aborts the start.
+            await asyncio.gather(*[
+                ib.set_local_data_port_number_async(9)
+                for ibs in self.raw_acq_ibs.values() for ib in ibs
+                if getattr(ib, 'BSB_TRANSPORT', None) == getattr(ib, 'BSB_TRANSPORT_UDP', 'udp')])
             await self.start_fpga_raw_data_transmission(
                 capture_config=initial_capture_config,
                 push_decoder=False,

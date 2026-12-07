@@ -424,6 +424,10 @@ class _FakeBoard:
 
     async def set_udp_data_target_address_async(self, ip_addr, port, eth_addr):
         self.target_addr = (ip_addr, port, eth_addr)
+        self.calls.append("set_udp_data_target_address")
+
+    async def set_local_data_port_number_async(self, port):
+        self.calls.append(("set_local_data_port_number", port))
 
 
 class _FakeFPGAs:
@@ -1293,3 +1297,24 @@ def test_single_board_burst_longer_than_the_capture_interval_is_explained():
         asyncio.run(fm.start_fpga_raw_data_transmission(
             capture_config=NameSpace(dict(_STAGGERED_GAIN_PROFILE, capture_rate=0)),
             gain_capture=True, push_decoder=False))
+
+
+@pytest.mark.parametrize("transport", ["udp", "tcpipe"])
+def test_udp_capture_data_goes_to_the_discard_port_until_raw_acq_gives_targets(monkeypatch, transport):
+    """A freshly programmed FPGA sends capture data to (last control source port + 1), often
+    another board's control socket: point UDP boards at port 9 before the capture starts."""
+    board = _FakeBoard(transport, capture_type="PROBER")
+    _FakeRawAcqClient.start_calls = []
+    _FakeRawAcqClient.target_addr = [((board.hostname, board.port), ("10.0.0.1", 54322, "aa:bb:cc:dd:ee:ff"))]
+    monkeypatch.setattr(fpga_master_mod, "RawAcqAsyncRESTClient", _FakeRawAcqClient)
+    fm = _master_with_board(board)
+
+    asyncio.run(fm.start_raw_acq_servers(
+        initial_capture_config=NameSpace(_PROBER_GAIN_PROFILE), gain_capture=True))
+
+    sink = ("set_local_data_port_number", 9)
+    if transport == "udp":
+        assert board.calls.index(sink) < board.calls.index("start_data_capture") \
+            < board.calls.index("set_udp_data_target_address")
+    else:
+        assert sink not in board.calls
