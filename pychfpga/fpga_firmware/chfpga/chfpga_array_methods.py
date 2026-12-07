@@ -1281,7 +1281,7 @@ class chFPGAArrayMethods(ArrayMethods):
         for cr in self.ic:
             for (slot, mb) in cr.slot.items():
                 for ch in range(16):
-                    mb.set_funcgen_function('ab', a=(slot - 1) << 4, b=ch << 4, channels=[ch])
+                    mb.set_funcgen('ab', a=(slot - 1) << 4, b=ch << 4, channels=[ch])
                 mb.set_data_source('funcgen')
 
 

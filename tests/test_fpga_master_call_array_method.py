@@ -60,3 +60,21 @@ def test_reports_a_missing_array():
     result = asyncio.run(_server(None).call_fpga_array_method('get_frequency_map'))
 
     assert result == dict(error='FPGA array is not created yet')
+
+
+def test_set_funcgen_function_endpoint_calls_set_funcgen():
+    """The endpoint kept its name when chFPGA.set_funcgen_function was renamed set_funcgen
+    (626d4d3b); it called the removed name and always failed."""
+    import logging
+    calls = []
+    board = SimpleNamespace(set_funcgen=lambda function, **kwargs: calls.append((function, kwargs)),
+                            get_id=lambda: (0, 0))
+    server = _server(SimpleNamespace(ib=[board]))
+    server.fpga_master.state = 'on'
+    server.log = logging.getLogger('test_set_funcgen_function')  # not 'test': shared with caplog tests
+    server.address, server.port = '', 54321  # used by repr()
+
+    result = asyncio.run(server.set_funcgen_function(function='ab', a=0, b=1))
+
+    assert calls == [('ab', {'a': 0, 'b': 1})]
+    assert result.startswith('Function generator function set to ab')

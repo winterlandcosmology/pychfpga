@@ -3251,7 +3251,7 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
             while trial < max_trial:
 
                 try:
-                    ib.set_funcgen_function(function, **kwargs)
+                    ib.set_funcgen(function, **kwargs)
 
                 except Exception as e:
                     trial += 1
