@@ -334,13 +334,15 @@ class FPGAMaster(object):
 
 
 
+        # Receiver configs (validated for every board before any server is started)
+        recv_configs = {server_name: self._raw_acq_receiver_config(server_name) for server_name in self.raw_acq}
+
         # Start the receivers concurrently
         start_results = await asyncio.gather(*[raw_acq_server.start(
                 name=recv_names[server_name],
                 ports=recv_ports[server_name],
                 stream_ids=self.raw_acq_stream_ids[server_name],
-                config=firmware_config_for_rest(
-                    self.raw_acq_ibs[server_name][0].fpga.get_receiver_config().as_dict()),
+                config=recv_configs[server_name],
                 comet_broker=conf.common_config.comet_broker.as_dict(),
                 jump_thresholds=conf.common_config.jump_thresholds,
                 metrics_refresh_time=conf.common_config.metrics_refresh_time,
@@ -702,14 +704,43 @@ class FPGAMaster(object):
             return
         tasks = []
         for server_name, server in self.raw_acq.items():
-            ibs = self.raw_acq_ibs.get(server_name)
-            if not ibs:
+            if not self.raw_acq_ibs.get(server_name):
                 continue
-            fw = firmware_config_for_rest(
-                ibs[0].fpga.get_receiver_config().as_dict())
-            tasks.append(server.update_config(fw))
+            tasks.append(server.update_config(self._raw_acq_receiver_config(server_name)))
         if tasks:
             await asyncio.gather(*tasks)
+
+    def _raw_acq_receiver_config(self, server_name):
+        """Return the receiver config for one raw_acq server, covering all of its boards.
+
+        raw_acq decodes every board of a server with one decoder. The decoder geometry is taken
+        from the first board, and its ``raw.stream_ids`` is replaced by the concatenated stream IDs
+        of all of the server's boards (raw_acq builds its stream table from that list, so with only the
+        first board's IDs it drops the other boards' packets). Every board must have the same
+        ``raw`` section apart from its stream IDs.
+        """
+        ibs = self.raw_acq_ibs[server_name]
+        configs = [firmware_config_for_rest(ib.fpga.get_receiver_config().as_dict()) for ib in ibs]
+
+        # Validation
+        def geometry(config):
+            return {k: v for k, v in config.get('raw', {}).items() if k != 'stream_ids'}
+
+        for ib, config in zip(ibs[1:], configs[1:]):
+            if geometry(config) != geometry(configs[0]):
+                differing = sorted(
+                    k for k in set(geometry(config)) | set(geometry(configs[0]))
+                    if geometry(config).get(k) != geometry(configs[0]).get(k))
+                raise RuntimeError(
+                    f'{self!r}: raw_acq server {server_name} cannot decode all of its boards with one '
+                    f'decoder: board {ib.get_id()} differs from board {ibs[0].get_id()} in raw capture '
+                    f'field(s) {differing}. Check that the boards run the same bitstream and capture '
+                    f'profile, or assign them to different raw_acq servers.')
+
+        config = configs[0]
+        if 'stream_ids' in config.get('raw', {}):
+            config['raw']['stream_ids'] = [sid for c in configs for sid in c['raw']['stream_ids']]
+        return config
 
     def _scramble_gains_for_firmware_order(self, gains):
         firmware_order_gains = {}

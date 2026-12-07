@@ -1029,3 +1029,73 @@ def test_raw_acq_receiver_with_firmware_correlator_builds_corr_processor(monkeyp
     receiver = _start_receiver_with_corr_section(monkeypatch, {"NCHAN": 16})
 
     assert isinstance(receiver.processors["corr"], _FakeCorrProcessor)
+
+
+class _FakeMultiReceiverConfig:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def as_dict(self):
+        return {"raw": dict(self.raw), "corr": {}}
+
+
+class _FakeCrateBoard(_FakeBoard):
+    def __init__(self, slot, **raw_overrides):
+        super().__init__("udp", capture_type="PROBER")
+        self.slot = slot
+        self.hostname = f"fpga{slot}.example"
+        self.raw = dict(capture_engine="PROBER", channels=[0, 1], frames_per_burst=4,
+                        stream_ids=self.get_stream_ids())
+        self.raw.update(raw_overrides)
+
+    def get_stream_ids(self, channels=None):
+        return [16 * self.slot + ch for ch in (channels or self.get_channels())]
+
+    def get_receiver_config(self):
+        return _FakeMultiReceiverConfig(self.raw)
+
+    def get_id(self, default_crate=0, default_slot=0):
+        return (0, self.slot)
+
+
+class _FakeCrateFPGAs:
+    def __init__(self, boards):
+        self.boards = boards
+
+    def get_iceboards(self, sources):
+        return list(self.boards)
+
+
+def _start_crate(monkeypatch, boards):
+    _FakeRawAcqClient.start_calls = []
+    _FakeRawAcqClient.target_addr = [
+        ((b.hostname, b.port), ("10.0.0.1", 54322, "aa:bb:cc:dd:ee:ff")) for b in boards]
+    monkeypatch.setattr(fpga_master_mod, "RawAcqAsyncRESTClient", _FakeRawAcqClient)
+    fm = _master_with_board(boards[0])
+    fm.fpgas = _FakeCrateFPGAs(boards)
+    asyncio.run(fm.start_raw_acq_servers())
+    return fm
+
+
+def test_raw_acq_decoder_covers_the_stream_ids_of_every_board(monkeypatch):
+    """One decoder per server, but its stream table must list every board's streams."""
+    boards = [_FakeCrateBoard(slot) for slot in range(3)]
+
+    fm = _start_crate(monkeypatch, boards)
+
+    config = _FakeRawAcqClient.start_calls[0]["config"]
+    assert config["raw"]["stream_ids"] == [0, 1, 16, 17, 32, 33]
+    assert config["raw"]["stream_ids"] == _FakeRawAcqClient.start_calls[0]["stream_ids"]
+
+    server = fm.raw_acq["raw_acq0"]
+    asyncio.run(fm._sync_raw_acq_firmware_config())
+    assert server.update_config_calls[-1]["raw"]["stream_ids"] == [0, 1, 16, 17, 32, 33]
+
+
+def test_raw_acq_rejects_boards_with_different_decoder_geometry_before_start(monkeypatch):
+    boards = [_FakeCrateBoard(0), _FakeCrateBoard(1, frames_per_burst=1)]
+
+    with pytest.raises(RuntimeError, match=r"board \(0, 1\).*frames_per_burst"):
+        _start_crate(monkeypatch, boards)
+
+    assert _FakeRawAcqClient.start_calls == []
