@@ -131,8 +131,11 @@ class BCTEngine(MMIRouter):
         #     self.logger.warning(f"{self!r}: There is no BCT 3rd CROSSBAR module in this firmware build")
 
     def set_data_width(self, width):
-        if self.CROSSBAR:
-            self.CROSSBAR.set_data_width(width)
+        # Every crossbar stage labels its own packet headers (ENCODING four-bit flag); the
+        # CROSSBAR3 header is the one that leaves the board in the shuffle modes.
+        for crossbar in (self.CROSSBAR, self.CROSSBAR2, self.CROSSBAR3):
+            if crossbar:
+                crossbar.set_data_width(width)
 
     def get_data_width(self):
         return self.CROSSBAR.get_data_width()
