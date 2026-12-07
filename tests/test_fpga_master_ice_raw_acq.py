@@ -994,3 +994,38 @@ def test_stop_skips_raw_hdf5_stop_when_config_duration_is_none(monkeypatch):
 
     assert fm.state == "off"
     assert server.stop_calls == 0
+
+
+def _start_receiver_with_corr_section(monkeypatch, corr_section):
+    receiver = raw_acq_receiver_mod.RawAcqReceiver()
+
+    async def ping(addr, timeout=0.3):
+        return ("10.10.10.33", 53000)
+
+    monkeypatch.setattr(raw_acq_receiver_mod, "RawDataProcessor", _FakeRawProcessor)
+    monkeypatch.setattr(raw_acq_receiver_mod, "CorrDataProcessor", _FakeCorrProcessor)
+    monkeypatch.setattr(receiver, "_ping_async", ping)
+    monkeypatch.setattr(receiver, "get_udp_socket", lambda addr: _FakeSocket(addr))
+    monkeypatch.setattr(receiver, "_get_mac_address", lambda if_addr: "aa:bb:cc:dd:ee:ff")
+    asyncio.run(receiver.start_async(
+        name="raw_acq0Recv",
+        ports=[{"port": "myport", "sources": [("10.10.10.103", 80, 80)]}],
+        stream_ids=[0],
+        config={"raw": {}, "corr": corr_section},
+        start_thread=False,
+    ))
+    return receiver
+
+
+def test_raw_acq_receiver_without_firmware_correlator_has_no_corr_processor(monkeypatch):
+    """shuffle256 has no correlator: its empty corr section must not build a CorrDataProcessor."""
+    receiver = _start_receiver_with_corr_section(monkeypatch, {})
+
+    assert receiver.processors["corr"] is None
+    assert isinstance(receiver.processors["raw"], _FakeRawProcessor)
+
+
+def test_raw_acq_receiver_with_firmware_correlator_builds_corr_processor(monkeypatch):
+    receiver = _start_receiver_with_corr_section(monkeypatch, {"NCHAN": 16})
+
+    assert isinstance(receiver.processors["corr"], _FakeCorrProcessor)

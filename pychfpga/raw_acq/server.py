@@ -219,8 +219,9 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
                               firmware_integration_period=None,
                               software_integration_period=None,
                               ):
+        corr = self._corr_processor()
         self.log.debug(f'{self!r}: Starting correlator data capture (calling receiver.processors["corr"].start_corr_hdf5)')
-        self.receiver.processors["corr"].start_corr_hdf5(
+        corr.start_corr_hdf5(
             base_dir=base_dir,
             base_filename=base_filename,
             capture_duration=capture_duration,
@@ -231,7 +232,6 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
             firmware_integration_period=firmware_integration_period,
             software_integration_period=software_integration_period,
             )
-        corr = self.receiver.processors["corr"]
         return (
             f"started correlator hdf5 writing to disk with "
             f"firmware_integ_period={corr.firmware_integ_period}."
@@ -239,8 +239,17 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
 
     @endpoint('stop-corr-hdf5')
     async def stop_corr_hdf5(self):
-        self.receiver.processors["corr"].stop_corr_hdf5()
+        self._corr_processor().stop_corr_hdf5()
         return "stopped correlator hdf5 writing to disk."
+
+    def _corr_processor(self):
+        """Return the correlator processor, or raise if the receiver has none."""
+        corr = self.receiver.processors.get("corr") if self.receiver else None
+        if corr is None:
+            raise RuntimeError(
+                'raw_acq has no correlator processor: the receiver is not started or the '
+                'loaded bitstream has no firmware correlator (empty corr receiver config)')
+        return corr
 
     @endpoint('get-rms')
     async def get_rms(self):

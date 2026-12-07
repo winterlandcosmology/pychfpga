@@ -339,7 +339,9 @@ class RawAcqReceiver(object):
             metrics_refresh_time=metrics_refresh_time,
             adc_rms_refresh_count=adc_rms_refresh_count,
         )
-        corr_proc = CorrDataProcessor(self, config=sections["corr"])
+        # A bitstream without a firmware correlator (e.g. shuffle256) sends an empty 'corr'
+        # section; there is then no correlator processor (the receiver treats None as absent).
+        corr_proc = CorrDataProcessor(self, config=sections["corr"]) if sections["corr"] else None
 
         self.processors = {
             "raw": raw_proc,

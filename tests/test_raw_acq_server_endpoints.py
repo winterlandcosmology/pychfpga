@@ -83,3 +83,14 @@ def test_status_reports_the_receive_thread_and_errors():
     assert result == dict(started=True, thread_alive=False, processing_errors=3,
                           last_processing_error="IndexError('x')")
     assert asyncio.run(_server(None).status()) == dict(started=False)
+
+
+def test_corr_hdf5_endpoints_reject_a_receiver_without_correlator():
+    """A shuffle256 receiver has processors['corr'] = None: say so instead of failing on None."""
+    import pytest
+    server = _server(SimpleNamespace(processors={"raw": object(), "corr": None}))
+
+    with pytest.raises(RuntimeError, match="no firmware correlator"):
+        asyncio.run(server.start_corr_hdf5())
+    with pytest.raises(RuntimeError, match="no firmware correlator"):
+        asyncio.run(server.stop_corr_hdf5())
