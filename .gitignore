@@ -43,6 +43,13 @@ tmp_*
 /tests/test_deployment_scripts.py
 /data_processing
 ai_reports/
+# Local bench test helpers and configs (SN0516 single board, SN030 bench crate on firn); not part of the repository
+/config/config_sn0516_funcgen_corr16.yaml
+/firmware_tests/config_ice_crate_030.yaml
+/firmware_tests/config_ice_sn0516.yaml
+/firmware_tests/corr_test.py
+/scripts/run_fpga_master_standalone.py
+/scripts/sn0516_*.py
 # Site-local crate 012 run configs and test scripts (not part of the repository)
 /crate012_corr16_arpfix_docker.env
 /crate012_corr16_arpfix_docker.yaml
