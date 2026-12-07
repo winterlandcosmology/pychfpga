@@ -604,6 +604,48 @@ def test_set_float_gain_table_encodes_ice_and_crs_one_lsb_gains(target_shift):
     )
 
 
+class _FakeGainTableScaler:
+    USE_COMPLEX_GAINS = False
+
+    def __init__(self, n_bins):
+        self.fpga = State(
+            NUMBER_OF_FREQUENCY_BINS=n_bins,
+            chan={0: State(FFT=_NaturalOrderFFT(np.arange(n_bins)))},
+        )
+        self.cached_gain_table, self.cached_gain_log, self.cached_gain_timestamp = {}, {}, {}
+
+    def _decode_float_gain_words(self, words, shift_left):
+        return SCALER._decode_float_gain_words(self, words, shift_left)
+
+    def set_page(self, page):
+        pass
+
+    def write_ram(self, addr, data):
+        pass
+
+
+def test_float_gains_are_encoded_to_the_nearest_mantissa():
+    """Rounded, not truncated: applied gains straddle the request within half an 11-bit LSB."""
+    scaler = _FakeGainTableScaler(256)
+    requested = np.geomspace(2.0**20, 2.0**30, 256) * 1.000123
+
+    SCALER.set_gain_table(scaler, requested.copy(), bank=0, log_gain=None)
+
+    error = scaler.cached_gain_table[0] / requested - 1
+    assert np.all(np.abs(error) <= 2.0**-11)
+    assert (error > 0).any() and (error < 0).any()
+
+
+def test_float_gain_mantissa_rounding_up_to_2048_carries_into_the_exponent():
+    scaler = _FakeGainTableScaler(256)
+    requested = np.full(256, 2.0**20)
+    requested[7] = 2047.9 * 2.0**10  # mantissa 2047.9 rounds to 2048 = 1024 x 2
+
+    SCALER.set_gain_table(scaler, requested.copy(), bank=0, log_gain=None)
+
+    assert scaler.cached_gain_table[0][7] == 2.0**21
+
+
 def test_uncached_real_gain_read_uses_firmware_bin_count():
     class FakeScaler:
         cached_gain_table = {}

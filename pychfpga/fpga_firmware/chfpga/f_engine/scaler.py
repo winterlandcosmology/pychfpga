@@ -248,6 +248,11 @@ class SCALER(MMI):
                 self.SHIFT_LEFT = glog_common
                 glog -= glog_common
                 gains /= 2.0**(glog + glog_common)
+                # Nearest 11-bit mantissa (not truncated); rounding up to 2**11 carries into the exponent
+                gains = np.round(gains)
+                carry = gains >= 2**11
+                gains[carry] /= 2
+                glog[carry] += 1
                 if any(gains < 0) or any(gains >= 2**11):
                     raise ValueError('Floating point gain mantissa exceeds 2**11')
                 if any(glog < 0) or any(glog >31):
