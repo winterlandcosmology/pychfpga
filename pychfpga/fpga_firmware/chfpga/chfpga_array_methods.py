@@ -3019,6 +3019,9 @@ class chFPGAArrayMethods(ArrayMethods):
 
         sync_timestamps = getattr(self, 'sync_timestamps', None)
         if sync_timestamps:
+            # The deltas are relative to the first board; if its capture fails, they are skipped
+            # for this pass (its failure is logged below) and the other metrics are still reported.
+            fn0 = ts0 = None
             for i, mb in enumerate(self.ib):
                 try:
                     fn, ts = await mb.capture_frame_time_async(format='raw')
@@ -3026,8 +3029,9 @@ class chFPGAArrayMethods(ArrayMethods):
                         fn0, ts0 = (fn, ts)
                     crate, slot = mb.get_id()
                     slot = mb.slot - 1
-                    metrics.add('fpga_time_delta', ts.nano - ts0.nano, crate=crate, slot=slot)
-                    metrics.add('fpga_frame_number_delta', fn - fn0, crate=crate, slot=slot)
+                    if ts0 is not None:
+                        metrics.add('fpga_time_delta', ts.nano - ts0.nano, crate=crate, slot=slot)
+                        metrics.add('fpga_frame_number_delta', fn - fn0, crate=crate, slot=slot)
                     metrics.add('fpga_time_error',
                                 ts.nano - (sync_timestamps[i].nano + fn * 2560),
                                 crate=crate, slot=slot)
@@ -3039,6 +3043,9 @@ class chFPGAArrayMethods(ArrayMethods):
                                 crate=crate, slot=slot)
                 except RuntimeError as e:
                     self.logger.error(f'{mb!r}: Frame time capture failed: {e}')
+                    if not i:
+                        self.logger.info(f'{mb!r}: No reference frame time in this metrics pass: '
+                                         f'skipping fpga_time_delta and fpga_frame_number_delta')
 
         return metrics
 
