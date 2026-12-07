@@ -171,9 +171,9 @@ CRATE012_CORR16:
                 capture_source: scaler
                 baseline_capture_rate: 10
                 capture_rate: 10        # sub-period = 2**(capture_rate + 1) frames (5.24 ms)
-                # Must stay 0 in a crate: the send delay is tmux_factor * zero-based slot
-                # (3 * 8 = 24 here), and with the 4-frame bursts the gain capture needs, any
-                # nonzero delay exceeds the 3-frame prober buffer and start_data_capture fails.
+                # Single board: no staggering needed. The send delay is tmux_factor x the board's
+                # position within its raw_acq server; for crate-wide capture see
+                # example_shuffle256_crate.yaml.
                 tmux_factor: 0
                 scaler_cap_data_type: fft_full
                 frames_per_burst: 4

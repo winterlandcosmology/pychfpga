@@ -1,0 +1,228 @@
+# fpga_master configuration example: one 16-board ICE crate (MGK7BP16) in shuffle256, with
+# crate-wide digital gain calibration through raw_acq.
+#
+#   fpga_master config/example_shuffle256_crate.yaml:SHUFFLE256_CRATE
+#
+# Adapt: corr_name/data_folder, the crate number and ARM addresses in fpga_array_params.hwm,
+# and the raw_acq server address. Derived from config_crate012_corr16.yaml (single board).
+#
+# Raw capture budget (why the capture settings below are what they are)
+# ----------------------------------------------------------------------
+# Each board's PROBER sends one 2 kB UDP packet per channel per captured frame. The gain
+# capture (fft_full, 4 frames per burst) is 64 packets = 136 kB per board and 1024 packets =
+# 2.17 MB per crate, sent to one raw_acq host. Measured on bench crate SN030 (2026-12-05) with
+# one 1 GbE receive port:
+#   - With all boards sending at once (tmux_factor 0), the switch drops most of every burst:
+#     only ~19 % of packets arrived, even at 0.17 Gb/s average, and gains never completed.
+#     tmux_factor staggers the boards: send delay = tmux_factor x the board's position within
+#     its raw_acq server x 0.524 ms. A board needs ~1.2 ms to send its burst, so tmux_factor 3
+#     (1.57 ms) serializes the crate: the last board starts at 23.6 ms and is done by ~25 ms.
+#     The default may change after more testing.
+#   - compute_gains.data_capture.capture_rate sets the extra captures within each 100 ms period:
+#     every 2**(capture_rate + 1) frames of 2.56 us. 13 = 41.9 ms, i.e. ~3 bursts per 100 ms,
+#     ~0.5 Gb/s for a crate; 100 averages took 23 s. 10 (5.24 ms, 3.3 Gb/s) saturates 1 GbE:
+#     control replies are lost and fpga_master stops answering. fpga_master refuses a sub-period
+#     or period shorter than the staggered sends (naming the largest tmux_factor that fits). The
+#     capture after each period boundary comes sooner (~16 ms at rate 13), so the late boards
+#     still skip about 1 capture in 3 there: gains take longer for them, but complete.
+#   - Two crates: give each crate its own raw_acq server and host port, with these settings.
+#     On one shared 1 GbE port both crates must be on the same raw_acq server (positions are
+#     counted per server); 32 boards then need ~50 ms of sends, so expect more skipped captures
+#     and use capture_rate 14 or more.
+#   - The normal 10 Hz capture keeps the gain geometry (4 frames per burst): ~0.2 Gb/s per crate.
+#     REST set-data-capture can change the source and capture_rate on the fly; the 10 Hz
+#     baseline, the burst length and tmux_factor need a restart.
+
+comet_broker: &comet_broker
+    enabled: False
+    host: recv1
+    port: 12050
+
+SHUFFLE256_CRATE:
+    corr_sn: "CRATE000"
+    corr_name: "CRATE000_SHUFFLE256"
+    comment: "shuffle256, one 16-board crate, crate-wide gain calibration"
+
+    # Run and current folders (fields: isotime, corr_name, data_folder, run_name, run_folder)
+    run_name: '{isotime}_{corr_name}'
+    data_folder: '/storage/crate000/shuffle256'
+    run_folder: '{data_folder}/{run_name}'
+    current_folder: '{data_folder}/current'
+
+    input_sn: "{corr_sn}{crate:02d}{slot_zero_based:02d}{input:02d}"
+    input_reorder: null
+    # Translates FPGA channel number into physical board input number
+    input_number_map: [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+
+    # fpga_master REST server address (overridden by --host/--port)
+    hostname: localhost
+    port: 54321
+
+    comet_broker:
+        <<: *comet_broker
+
+    debug:
+        allow_empty_fpga_array: False
+
+    logging:
+        base_package_name: 'pychfpga'
+        script_name: 'pychfpga.fpga_master'
+        dict_config:
+            formatters:
+                long:
+                    format: "%(asctime)s %(levelname)s %(name)s.%(funcName)s() %(filename)s:%(lineno)d>> %(message)s"
+                    datefmt: "%b %d %H:%M:%S"
+                short:
+                    format: "%(asctime)s %(levelname)s %(name)s: %(message)s"
+                    datefmt: "%H:%M:%S"
+            handlers:
+                stderr:
+                    class: logging.StreamHandler
+                    formatter: short
+                    level: DEBUG
+                syslog:
+                    class: logging.handlers.SysLogHandler
+                    formatter: long
+                    level: DEBUG
+                fm_monitoring_logfile:
+                    class: logging.handlers.RotatingFileHandler
+                    formatter: short
+                    level: INFO
+                    filename: "%(run_folder)s/fpga_master.log"
+                    maxBytes: 10000000
+                    backupCount: 100
+                fm_debug_logfile:
+                    class: logging.handlers.RotatingFileHandler
+                    formatter: long
+                    level: DEBUG
+                    filename: "%(run_folder)s/fpga_master_debug.log"
+                    maxBytes: 10000000
+                    backupCount: 100
+                ra_logfile:
+                    class: logging.handlers.RotatingFileHandler
+                    formatter: long
+                    level: DEBUG
+                    filename: "%(run_folder)s/raw_acq.log"
+                    maxBytes: 10000000
+                    backupCount: 100
+            loggers:
+                pychfpga:
+                    level: DEBUG
+                    handlers: [fm_debug_logfile, fm_monitoring_logfile, stderr, syslog]
+                    propagate: false
+                pychfpga.raw_acq:
+                    level: DEBUG
+                    handlers: [ra_logfile, stderr, syslog]
+                    propagate: false
+        log_levels:
+
+    fpga:
+        fpga_array_params:
+            # The crate is named and every board attached to it by ARM IP:slot:crate, so no
+            # crate discovery (an all-boards backplane IPMI read) runs; see AGENTS.md.
+            hwm: 'MGK7BP16 000:0 MGK7MB 10.10.2.0:1:0 MGK7MB 10.10.2.1:2:0 MGK7MB 10.10.2.2:3:0 MGK7MB 10.10.2.3:4:0 MGK7MB 10.10.2.4:5:0 MGK7MB 10.10.2.5:6:0 MGK7MB 10.10.2.6:7:0 MGK7MB 10.10.2.7:8:0 MGK7MB 10.10.2.8:9:0 MGK7MB 10.10.2.9:10:0 MGK7MB 10.10.2.10:11:0 MGK7MB 10.10.2.11:12:0 MGK7MB 10.10.2.12:13:0 MGK7MB 10.10.2.13:14:0 MGK7MB 10.10.2.14:15:0 MGK7MB 10.10.2.15:16:0'
+            ignore_missing_boards: False
+            mode: shuffle256
+            prog: 2                 # always reprogram (also clears any FFT bypass left by tests)
+            open: 1
+            sync_method: 'distributed_time'  # time from the crate backplane
+            sync_source: 'bp_time'
+            udp_retries: 10
+            fpga_ip_addr_fn: '(a,b,3,d)'
+        sync_params:                # used only with enable: True; the rest goes to the array sync
+            enable: True
+            max_sync_time_difference: 100   # ns (AGENTS.md: pass it explicitly on crates)
+
+        noise_injection:            # none
+
+        adc_delay_params:           # passed to set_adc_delays()
+            source: 'default'
+            compute_delays: 1       # compute and save delays for boards without a table
+            save_delays: True
+            delay_table_folder: '{data_folder}/adc_delays'
+            check_sync_delays: 0
+            check_adc_delays: 10
+            verbose: 1
+            retry: 5
+
+        channelizer_params:         # passed to set_channelizer()
+            adc_mode: 'data'
+            adc_sampling_mode: 0
+            adc_bandwidth: 2
+            adcdaq_mode: 'data'
+            data_source: 'adc'      # sky signal. Bench alternative: 'noise' (funcgen LFSR),
+                                    # with funcgen_right_shift: 2
+            funcgen_left_shift: 0
+            funcgen_right_shift: 0
+            fft_bypass: False
+            scaler_bypass: False
+            offset_binary_encoding: False
+
+        raw_data_capture:           # normal capture after the gain phase (source and rate only)
+            capture_source: 'adc'
+            baseline_capture_rate: 10   # Hz; must equal compute_gains.data_capture
+            capture_rate: 23            # no extra sub-period captures
+            tmux_factor: 3              # must equal compute_gains.data_capture; see the header
+                                        # (the staggered sends must also fit this capture_rate)
+            scaler_cap_data_type: 0
+            frames_per_burst: 1         # PROBER keeps the gain profile's 4-frame bursts
+
+        reset_stats: True
+
+        initial_gains:              # overwritten by load_initial_gains and compute_gains
+            - [['*'], [0.0, 20]]
+
+        load_initial_gains: True
+
+        gain_hdf5:
+            output_dir: '{data_folder}/digital_gains/'
+            output_suffix: "digitalgain"
+            search: True
+            max_num: 1
+            max_file_size: 1000000000
+
+        compute_gains:
+            enable: True            # gains are required: a failed gain phase aborts the start
+            save_gains: True
+            targets:
+              - ['*']
+            number_of_fft_averages: 100
+            target: 2.1213203436
+            # Each capture attempt waits attempt_timeout s (100 averages took ~20 s on SN030);
+            # incomplete channels are captured again, up to max_attempts in total, then the
+            # start (or REST compute-gains) fails naming the boards concerned.
+            attempt_timeout: 120
+            max_attempts: 2
+            data_capture:
+                capture_source: scaler
+                baseline_capture_rate: 10
+                capture_rate: 13        # 41.9 ms between bursts, 0.41 Gb/s per crate; see the header
+                tmux_factor: 3
+                scaler_cap_data_type: fft_full
+                frames_per_burst: 4
+
+        firmware_correlator:
+            enable: False           # shuffle256 has no firmware correlator
+
+    raw_acq:
+        enable: True
+        no_ping: False              # ICE raw_acq needs ping/interface/MAC discovery
+        use_fixed_port_numbers: True
+        servers:
+            'raw_acq0':
+                hostname: localhost # acquisition server is started separately
+                port: 54322
+                receiver_ports:
+                    - {port: 'myport', sources: [{crate: '*', slot: '*'}]}
+        common_config:
+            hdf5_capture_refresh_time: 0
+            hdf5_capture_duration: null     # do not write raw ADC HDF5 data
+            hdf5_capture_folder: '{run_folder}/raw_acq/'
+            hdf5_capture_filename: '{file_number:06d}'
+            hdf5_capture_elements_per_file: 131072
+            metrics_refresh_time: 1
+            adc_rms_refresh_count: 60
+            input_number_map: [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+            jump_thresholds: [24, 48, 96]
+            comet_broker:
+                <<: *comet_broker

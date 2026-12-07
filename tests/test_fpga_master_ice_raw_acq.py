@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -41,6 +42,22 @@ def test_ice_corr16_configs_enable_raw_acq_with_ping(path, name):
     assert conf.fpga.compute_gains.data_capture.scaler_cap_data_type == "fft_full"
     assert conf.fpga.compute_gains.data_capture.frames_per_burst == 4
     assert conf.fpga.raw_data_capture.frames_per_burst == 1
+
+
+def test_shuffle256_crate_example_config_is_consistent():
+    """The crate example keeps the two profiles compatible (as fpga_master requires) and gives
+    compute_gains only arguments it accepts."""
+    conf = load_config("config/example_shuffle256_crate.yaml", "SHUFFLE256_CRATE")
+    gain, normal = conf.fpga.compute_gains.data_capture, conf.fpga.raw_data_capture
+
+    assert conf.fpga.fpga_array_params.mode == "shuffle256"
+    assert conf.raw_acq.enable is True and conf.raw_acq.no_ping is False
+    assert gain.baseline_capture_rate == normal.baseline_capture_rate
+    assert gain.tmux_factor == normal.tmux_factor == 3
+    assert (gain.capture_rate, gain.frames_per_burst, gain.scaler_cap_data_type) == (13, 4, "fft_full")
+    assert conf.fpga.firmware_correlator.enable is False
+    gain_args = set(conf.fpga.compute_gains) - {"enable", "data_capture"}
+    assert gain_args <= set(inspect.signature(fpga_master_mod.FPGAMaster.compute_gains).parameters)
 
 
 def test_crs_raw_acq_config_keeps_current_settings():

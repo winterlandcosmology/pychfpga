@@ -176,6 +176,9 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
 
 ## Corner-turn crate (shuffle256) notes
 
+- Crate-wide raw capture and gain calibration (one raw_acq host for 16 boards): staggered
+  sends (`tmux_factor`) are required and `capture_rate` must fit 1 GbE. The limits, measured on
+  SN030 on 2026-12-05, are documented in the header of `config/example_shuffle256_crate.yaml`.
 - `CTProber.get_packet_geometry` derives the geometry from the CROSSBAR3
   bin-sel registers whenever `CROSSBAR3.BIN_SEL[0].BYPASS == 0` (shuffle256/
   512/chord16). The old CB1-only readback under-reported shuffle256 packets
