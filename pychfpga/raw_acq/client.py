@@ -94,11 +94,14 @@ class RawAcqAsyncRESTClient(AsyncRESTClient):
         return data
 
     async def start_fft_rms(self, stream_ids=[], target_gain_bank=0, number_of_frames=100):
-        await self.post(
+        return await self.post(
             'start-fft-rms',
             stream_ids=stream_ids,
             target_gain_bank=target_gain_bank,
             number_of_frames=number_of_frames)
+
+    async def get_fft_rms_status(self):
+        return await self.get('get-fft-rms-status')
 
     async def get_fft_rms(self):
         ix, rms = await self.get('get-fft-rms')

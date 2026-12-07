@@ -163,12 +163,13 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
         if raw_proc is None:
             raise RuntimeError("raw processor is not running; call /start first")
         fft = raw_proc.fft
-        await fft.start_fft_rms_async(
+        ignored_stream_ids = await fft.start_fft_rms_async(
             stream_ids=stream_ids,
             target_gain_bank=target_gain_bank,
             number_of_frames=number_of_frames)
         return dict(
             stream_ids=stream_ids,
+            ignored_stream_ids=ignored_stream_ids,
             number_of_frames=number_of_frames,
             target_gain_bank=target_gain_bank,
         )

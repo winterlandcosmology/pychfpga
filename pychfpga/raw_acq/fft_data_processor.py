@@ -328,14 +328,19 @@ class FFTDataProcessor:
         return summary
 
     async def start_fft_rms_async(self, stream_ids, target_gain_bank, number_of_frames=100):
-        """Start averaged per-bin RMS acquisition for stream IDs and scaler bank."""
+        """Start averaged per-bin RMS acquisition for stream IDs and scaler bank.
+
+        Returns the requested stream IDs that this receiver does not know (they are ignored).
+        """
         decoder = self._validate_fft_decoder_for_rms()
         ix = [self.sid_map[int(sid)] for sid in stream_ids if int(sid) in self.sid_map]
-        if not ix:
+        ignored = [int(sid) for sid in stream_ids if int(sid) not in self.sid_map]
+        if ignored:
             self.log.warning(
-                f'{self!r}: start_fft_rms ignored stream_ids {stream_ids!r} '
+                f'{self!r}: start_fft_rms ignored stream_ids {ignored!r} '
                 f'(known={list(self.sid_map.keys())})')
-            return
+        if not ix:
+            return ignored
         with self.fft_lock:
             self.fft_target_bank[ix] = target_gain_bank
             self.fft_rms_average[ix] = number_of_frames
@@ -355,6 +360,7 @@ class FFTDataProcessor:
         self._diag_rows_complete = 0
         self._diag_rows_incomplete = 0
         self._diag_max_count = 0
+        return ignored
 
     async def get_fft_rms_async(self, all_done=True):
         """Return per-bin FFT RMS products that are ready."""

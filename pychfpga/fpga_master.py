@@ -199,6 +199,7 @@ class FPGAMaster(object):
         self.log.info(f"{self!r}: Version {__version__}")
 
         self.gain_calc_metrics = Metrics()
+        self.gain_calc_failed = 0  # 1 after a failed runtime gain calculation, until one succeeds
         self.gain_hdf5 = None
         self._gain_operation_lock = asyncio.Lock()
 
@@ -788,8 +789,16 @@ class FPGAMaster(object):
                             save_gains=False,
                             noise_injection=None,
                             number_of_fft_averages=100,
-                            target=calculate_gains.DEFAULT_GAIN_TARGET):
-        """Compute and apply float digital gains from the active FFT capture."""
+                            target=calculate_gains.DEFAULT_GAIN_TARGET,
+                            attempt_timeout=120,
+                            max_attempts=2):
+        """Compute and apply float digital gains from the active FFT capture.
+
+        Each capture attempt waits up to `attempt_timeout` seconds for raw_acq to complete
+        every channel. Channels still incomplete are captured again, up to `max_attempts`
+        attempts in total; then a RuntimeError names the boards concerned and no gains are
+        applied.
+        """
         ib_chans = list(self.fpgas.get_iceboards(targets, lane_type='chan').items())
         if not ib_chans:
             self.log.error(
@@ -833,36 +842,67 @@ class FPGAMaster(object):
                 stream_ids=stream_ids,
                 target=target,
                 target_shift=[target_shifts[tuple(cid)] for cid in channel_ids])
-            await server.start_fft_rms(
-                stream_ids=stream_ids,
-                target_gain_bank=0,
-                number_of_frames=number_of_fft_averages)
-            while not gc.is_done():
-                self.log.info(
-                    f'{self!r}: *** Gain calculator : waiting for averaged FFT '
-                    f'RMS data from raw acq')
-                await asyncio.sleep(wait_time)
-                sids, rms = await server.get_fft_rms()
-                if len(sids) == 0:
-                    continue
-                self.log.info(
-                    f'{self!r}: *** Gain calculator : Got FFT RMS '
-                    f'for {len(sids)} channels')
-                gc.update_gains(np.array(sids), np.array(rms))
-                self.gain_calc_metrics.add('fpga_gains_done', value=np.sum(gc.done))
-                for j, sid in enumerate(sids):
-                    if sid not in local_sid_index_map:
-                        continue
-                    bix = local_sid_index_map[sid]
-                    cid = channel_ids[bix]
-                    self.gain_calc_metrics.add(
-                        'fpga_gain_calc_rms',
-                        stream_id=sid, channel_id=cid,
-                        value=np.mean(np.array(rms)[j]))
-                    self.gain_calc_metrics.add(
-                        'fpga_gain_calc_percent_complete',
-                        stream_id=sid, channel_id=cid,
-                        value=gc.percent_done())
+            pending_stream_ids = list(stream_ids)
+            for capture_attempt in range(1, max_attempts + 1):
+                started = await server.start_fft_rms(
+                    stream_ids=pending_stream_ids,
+                    target_gain_bank=0,
+                    number_of_frames=number_of_fft_averages)
+                if started.get('ignored_stream_ids'):
+                    raise RuntimeError(
+                        f'raw_acq {server!r} does not know stream IDs '
+                        f'{started["ignored_stream_ids"]}: its receiver config does not cover '
+                        f'every target channel, so their gains can never be computed')
+                deadline = time.monotonic() + attempt_timeout
+                while not gc.is_done():
+                    timed_out = time.monotonic() > deadline  # poll once more after the deadline
+                    self.log.info(
+                        f'{self!r}: *** Gain calculator : waiting for averaged FFT '
+                        f'RMS data from raw acq')
+                    await asyncio.sleep(wait_time)
+                    sids, rms = await server.get_fft_rms()
+                    if len(sids):
+                        self.log.info(
+                            f'{self!r}: *** Gain calculator : Got FFT RMS '
+                            f'for {len(sids)} channels')
+                        gc.update_gains(np.array(sids), np.array(rms))
+                        self.gain_calc_metrics.add('fpga_gains_done', value=np.sum(gc.done))
+                    for j, sid in enumerate(sids):
+                        if sid not in local_sid_index_map:
+                            continue
+                        bix = local_sid_index_map[sid]
+                        cid = channel_ids[bix]
+                        self.gain_calc_metrics.add(
+                            'fpga_gain_calc_rms',
+                            stream_id=sid, channel_id=cid,
+                            value=np.mean(np.array(rms)[j]))
+                        self.gain_calc_metrics.add(
+                            'fpga_gain_calc_percent_complete',
+                            stream_id=sid, channel_id=cid,
+                            value=gc.percent_done())
+                    if timed_out:
+                        break
+                if gc.is_done():
+                    break
+                pending_stream_ids = [sid for sid, done in zip(stream_ids, gc.done) if not done]
+                n_frames = {row['stream_id']: row['n_frames']
+                            for row in ((await server.get_fft_rms_status()) or {}).get('channels', [])}
+                boards = collections.defaultdict(list)  # averages done per incomplete channel
+                for cid, sid, done in zip(channel_ids, stream_ids, gc.done):
+                    if not done:
+                        boards[tuple(cid[:2])].append(n_frames.get(sid, 0))
+                incomplete = '; '.join(
+                    f'board {board}: {len(averages)} channel(s), {min(averages)}-{max(averages)} of '
+                    f'{number_of_fft_averages} averages' for board, averages in boards.items())
+                msg = (f'{self!r}: gain capture attempt {capture_attempt}/{max_attempts} timed out '
+                       f'after {attempt_timeout:.0f} s with {len(pending_stream_ids)} of '
+                       f'{len(stream_ids)} channels incomplete: {incomplete}')
+                if capture_attempt == max_attempts:
+                    raise RuntimeError(
+                        f'{msg}. No gains were applied. Likely causes: lost raw capture packets '
+                        f'(check tmux_factor, capture_rate and the receive link), a board not '
+                        f'sending, or raw_acq not receiving.')
+                self.log.warning(f'{msg}; capturing those channels again')
 
             filtered_gains, mask = gc.get_filtered_gains()
             self.log.info(
@@ -894,15 +934,20 @@ class FPGAMaster(object):
                 gpio.ADC_OV_CLEAR = 0xff
                 gpio.ADC_OV_CLEAR = 0
             tasks = [
-                direct_gains(
+                asyncio.ensure_future(direct_gains(
                     raw_acq_server,
                     server_channel_ids[raw_acq_server_name],
                     server_stream_ids[raw_acq_server_name],
-                    target_shifts)
+                    target_shifts))
                 for raw_acq_server_name, raw_acq_server in self.raw_acq.items()
                 if server_channel_ids[raw_acq_server_name]
             ]
-            gain_sets = await asyncio.gather(*tasks)
+            try:
+                gain_sets = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:  # stop the other servers' captures too
+                    task.cancel()
+                raise
             last_reports = []
             for ib, channels in ib_chans:
                 gpio = getattr(ib, 'fpga', ib).GPIO
@@ -1002,8 +1047,11 @@ class FPGAMaster(object):
                             targets=[group], **gain_config)
                 else:
                     await self.compute_gains(**gain_config)
+                self.gain_calc_failed = 0
             except Exception as exc:
                 gain_error = exc
+                self.gain_calc_failed = 1
+                self.log.error(f'{self!r}: runtime gain calculation failed: {exc}')
                 raise
             finally:
                 try:
@@ -2962,6 +3010,7 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
             try:
                 if self.fpga_master and self.fpga_master.state == 'on' and self.fpga_master.fpgas:
                     self.metrics.add(self.fpga_master.gain_calc_metrics.pop()) # add whatever gain calc metrics we have
+                    self.metrics.add('fpga_gain_calc_failed', value=self.fpga_master.gain_calc_failed)
                     await self.fpga_master.fpgas.get_arm_metrics_async(self.metrics)
                     self.log.debug(f'{self!r}: Successfully got ARM metrics')
                 else:

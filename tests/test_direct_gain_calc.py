@@ -1,6 +1,7 @@
 """Tests for direct RMS gain calculation."""
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -288,9 +289,13 @@ class _FakeGainServer:
 
     async def start_fft_rms(self, **kwargs):
         self.starts.append(kwargs)
+        return dict(ignored_stream_ids=[])
 
     async def get_fft_rms(self):
         return [10], self.rms.tolist()
+
+    async def get_fft_rms_status(self):
+        return dict(channels=[])
 
 
 def _fake_master(ib, server=None):
@@ -818,6 +823,7 @@ def test_runtime_gain_failure_restores_normal_source():
 
     with pytest.raises(ValueError, match='gain input RMS is invalid'):
         asyncio.run(FPGAMaster.runtime_compute_gains(master))
+    assert master.gain_calc_failed == 1  # reported as fpga_gain_calc_failed until a success
 
     assert [event[0] for event in events] == [
         'set-capture',
@@ -1302,3 +1308,98 @@ def test_compute_gains_applies_one_lsb_floor_to_sub_lsb_rms():
     assert when == 'now'
     assert ib.start_calls == []
     assert master.raw_acq_sync_count == 0
+
+
+class _TwoChannelFpgas(_FakeFpgas):
+    def get_iceboards(self, targets, lane_type='chan'):
+        return {self.ib[0]: [0, 1]}
+
+
+class _ScriptedGainServer:
+    """raw_acq stand-in: streams in `never` never complete, those in `late` only after a re-arm."""
+
+    def __init__(self, never=(), late=(), unknown=()):
+        self.never, self.late, self.unknown = set(never), set(late), set(unknown)
+        self.starts = []
+        self.pending = set()
+
+    async def start_fft_rms(self, stream_ids, **kwargs):
+        self.starts.append(list(stream_ids))
+        self.pending |= set(stream_ids) - self.unknown
+        return dict(ignored_stream_ids=[sid for sid in stream_ids if sid in self.unknown])
+
+    async def get_fft_rms(self):
+        ready = sorted(sid for sid in self.pending
+                       if sid not in self.never and not (sid in self.late and len(self.starts) < 2))
+        self.pending -= set(ready)
+        return ready, [[100.0] * 4 for _ in ready]
+
+    async def get_fft_rms_status(self):
+        return dict(channels=[dict(stream_id=sid, n_frames=37, target=100) for sid in self.pending])
+
+
+def _two_channel_master(server):
+    ib = _FakeBoard(_FakeFPGA())
+    master = _fake_master(ib, server)
+    master.fpgas = _TwoChannelFpgas(ib)
+    return master
+
+
+def test_gain_capture_timeout_recaptures_only_the_incomplete_channels():
+    server = _ScriptedGainServer(late=[11])
+    master = _two_channel_master(server)
+
+    asyncio.run(FPGAMaster.compute_gains(
+        master, targets=[('*',)], number_of_fft_averages=1, attempt_timeout=0.01))
+
+    assert server.starts == [[10, 11], [11]]
+    gains = master.fpgas.set_calls[0][0]
+    assert set(gains) == {(0, 1, 0), (0, 1, 1)}
+
+
+def test_gain_capture_fails_loudly_and_applies_nothing_after_the_last_attempt():
+    server = _ScriptedGainServer(never=[11])
+    master = _two_channel_master(server)
+
+    with pytest.raises(RuntimeError, match=r"attempt 2/2 timed out.*board \(0, 1\): 1 channel\(s\), 37-37 of 1 averages.*No gains were applied"):
+        asyncio.run(FPGAMaster.compute_gains(
+            master, targets=[('*',)], number_of_fft_averages=1, attempt_timeout=0.01, max_attempts=2))
+
+    assert server.starts == [[10, 11], [11]]
+    assert master.fpgas.set_calls == []
+
+
+def test_gain_capture_rejects_stream_ids_unknown_to_raw_acq_at_once():
+    server = _ScriptedGainServer(unknown=[11])
+    master = _two_channel_master(server)
+
+    with pytest.raises(RuntimeError, match=r"does not know stream IDs \[11\]"):
+        asyncio.run(FPGAMaster.compute_gains(
+            master, targets=[('*',)], number_of_fft_averages=1, attempt_timeout=10))
+
+    assert server.starts == [[10, 11]]
+    assert master.fpgas.set_calls == []
+
+
+def test_start_fft_rms_returns_the_stream_ids_it_does_not_know(fft_processor):
+    fft_processor._alloc_fft_rms_buffers(fft_processor.NCHAN, 4)
+
+    ignored = asyncio.run(fft_processor.start_fft_rms_async(
+        [10, 11, 42], target_gain_bank=0, number_of_frames=2))
+
+    assert ignored == [11, 42]
+    assert asyncio.run(fft_processor.start_fft_rms_async(
+        [10], target_gain_bank=0, number_of_frames=2)) == []
+
+
+def test_gain_capture_default_timeout_is_a_constant(monkeypatch):
+    """The default attempt_timeout (120 s) does not depend on the capture rate (CRS unchanged);
+    a fake clock advances 10 s per read."""
+    import pychfpga.fpga_master as fpga_master_mod
+    clock = iter(range(0, 10**6, 10))
+    monkeypatch.setattr(fpga_master_mod, 'time', SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 0.0))
+    server = _ScriptedGainServer(never=[11])
+    master = _two_channel_master(server)
+
+    with pytest.raises(RuntimeError, match="timed out after 120 s"):
+        asyncio.run(FPGAMaster.compute_gains(master, targets=[('*',)], number_of_fft_averages=1))
