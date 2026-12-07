@@ -1392,6 +1392,20 @@ def test_start_fft_rms_returns_the_stream_ids_it_does_not_know(fft_processor):
         [10], target_gain_bank=0, number_of_frames=2)) == []
 
 
+def test_sync_params_enable_flag_is_not_passed_to_array_sync():
+    """sync() has no 'enable' argument: passing the whole sync_params section raised TypeError."""
+    ib = _FakeBoard(_FakeFPGA())
+    master = _fake_master(ib)
+    master.config.fpga.sync_params = State(enable=True, max_sync_time_difference=100)
+    sync_kwargs = []
+    master.fpgas.sync = lambda **kwargs: sync_kwargs.append(kwargs)
+
+    asyncio.run(FPGAMaster.start_fpga_raw_data_transmission(
+        master, capture_config=_ice_capture_profile(gain=True), gain_capture=True, sync=True))
+
+    assert sync_kwargs == [{'max_sync_time_difference': 100}]
+
+
 def test_gain_capture_default_timeout_is_a_constant(monkeypatch):
     """The default attempt_timeout (120 s) does not depend on the capture rate (CRS unchanged);
     a fake clock advances 10 s per read."""

@@ -606,7 +606,7 @@ class FPGAMaster(object):
         if period and sync:
             sync_params = self.config.fpga.get('sync_params', {})
             if sync_params.get('enable', False):
-                self.fpgas.sync(**sync_params)
+                self.fpgas.sync(**{k: v for k, v in sync_params.items() if k != 'enable'})
             else:
                 self.fpgas.sync()
 
@@ -1606,7 +1606,7 @@ class FPGAMaster(object):
             self.log.info('Synchronizing the static PROBER capture profile')
             sync_params = conf.fpga.get('sync_params', {})
             if sync_params.get('enable', False):
-                ca.sync(**sync_params)
+                ca.sync(**{k: v for k, v in sync_params.items() if k != 'enable'})
             else:
                 ca.sync()
             capture_synchronized = True
@@ -1648,7 +1648,7 @@ class FPGAMaster(object):
                 self.log.info('Synchronizing gain-capture phase')
                 sync_params = conf.fpga.get('sync_params', {})
                 if sync_params.get('enable', False):
-                    ca.sync(**sync_params)
+                    ca.sync(**{k: v for k, v in sync_params.items() if k != 'enable'})
                 else:
                     ca.sync()
                 capture_synchronized = True
@@ -1702,7 +1702,7 @@ class FPGAMaster(object):
             self.log.info('Synchronizing normal capture phase')
             sync_params = conf.fpga.get('sync_params', {})
             if sync_params.get('enable', False):
-                ca.sync(**sync_params)
+                ca.sync(**{k: v for k, v in sync_params.items() if k != 'enable'})
             else:
                 ca.sync()
 
