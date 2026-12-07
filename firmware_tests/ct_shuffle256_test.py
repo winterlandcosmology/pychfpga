@@ -577,8 +577,14 @@ class TestCTShuffle256(TestModule):
              f"{self._stream_id16(mb, s256_lane):#06x}")
         assert (w1 >> 31) & 1 == 0, "bypass header bit"
         assert (w1 >> 30) & 1 == int(send_flags), "send_flags header bit"
-        # CB2/CB3 never program the header bins/channels/four_bits fields;
-        # they read zero by design and are not asserted here.
+        assert (w1 >> 29) & 1 == int(geometry['use_offset_binary']), \
+            ("offset-binary header bit does not match the CB1 setting: "
+             "CROSSBAR3's USE_OFFSET_BINARY was not programmed (set_offset_binary_encoding)")
+        assert (w1 >> 28) & 1 == int(geometry['four_bits']), \
+            ("four-bit header bit does not match the CB1 setting: "
+             "CROSSBAR3's FOUR_BITS was not programmed (set_data_width)")
+        # CB2/CB3 never program the header bins/channels fields; they read
+        # zero by design and are not asserted here.
         # The trailer is a real error register on sep24+ firmware (earlier
         # builds polluted it with stale sublane-FIFO data) and must be zero
         # on a clean datapath.
@@ -594,6 +600,62 @@ class TestCTShuffle256(TestModule):
              f"(expected {ts_delta * fpp}) - frame numbering is inconsistent")
         assert int(mb.CT_PROBER.OVERRUN) == 0
         assert int(mb.CT_PROBER._DATA_FIFO_OVERFLOW_STICKY) == 0
+
+    @pytest.mark.ct_shuffle256
+    def test_packet_geometry_encoding(self, crate_setup, xr):
+        '''
+        The output packet header describes the data encoding, in both encodings.
+
+        Switches every board between 2's complement and offset binary with
+        set_offset_binary_encoding() (the call fpga_master makes from the
+        config) and checks, on the outer slots and lanes, that the header's
+        four-bit and offset-binary bits (w1 bits 28/29) follow, and that the
+        data bytes carry the matching encoding: with symmetric saturation the
+        scaler never outputs -8, so the 4-bit code 8 is absent from 2's
+        complement data and the code 0 from offset-binary data. The original
+        encoding is restored afterwards.
+
+        Must run before the algorithm/flags stages: they bypass the scaler,
+        which then applies no offset encoding.
+        '''
+        logger = self.get_logger()
+        boards = list(self.array.ib)
+        not_ready = [(mb.slot, ch) for mb in boards for ch in mb.default_channels
+                     if int(mb.chan[ch].SCALER.BYPASS) or not int(mb.chan[ch].SCALER.SATURATE_ON_MINUS_7)]
+        assert not not_ready, \
+            (f"scaler bypassed or symmetric saturation off on (slot, channel) {not_ready[:8]}: "
+             f"run this stage before the algorithm/flags stages, or reprogram the crate (prog=2)")
+        original = {mb.slot: bool(int(mb.chan[mb.default_channels[0]].SCALER.USE_OFFSET_BINARY))
+                    for mb in boards}
+        failures = []
+        try:
+            for offset in (False, True):
+                for mb in boards:
+                    mb.set_offset_binary_encoding(offset)  # register writes only; no sync needed
+                forbidden = 0x0 if offset else 0x8
+                for slot in sorted(self._populated_slots() & {1, 16}):
+                    mb = self._slot_board(slot)
+                    for lane in (0, 7):
+                        ts, raw, counts, geometry = self._capture(mb, lane, ncap=2, format='32')
+                        words = raw[:, 0, :].astype(np.int64) & 0xFFFFFFFF
+                        w1 = int(words[0, 1])
+                        tag = f"[offset={offset} slot {slot} lane {lane}]"
+                        logger.info(f"{tag} w1={w1:#010x}")
+                        if (w1 >> 29) & 1 != int(offset) or (w1 >> 28) & 1 != 1:
+                            failures.append(f"{tag} header w1={w1:#010x}: expected four-bit=1, "
+                                            f"offset-binary={int(offset)} (bits 28/29)")
+                        data_words = words[:, 4:4 + geometry['frames_per_packet'] * 512]
+                        data_bytes = data_words.astype('<u4').view(np.uint8)
+                        nibbles = np.concatenate([data_bytes >> 4, data_bytes & 0xF])
+                        n_forbidden = int(np.count_nonzero(nibbles == forbidden))
+                        if n_forbidden:
+                            failures.append(f"{tag} {n_forbidden} of {nibbles.size} data nibbles are "
+                                            f"{forbidden}, which this encoding never produces")
+        finally:
+            for mb in boards:
+                mb.set_offset_binary_encoding(original[mb.slot])
+        assert not failures, \
+            f"{len(failures)} encoding problem(s):\n" + '\n'.join(failures)
 
     @pytest.mark.ct_shuffle256
     def test_output_lane_framing(self, crate_setup, xr):
@@ -629,9 +691,13 @@ class TestCTShuffle256(TestModule):
                             f"{w0:#010x} repeated {dups}x - per-lane output "
                             f"strobes broken (pre-sep24 shared-strobe defect)")
                         continue
-                    if int(row[1]) != 0x42000000:
+                    expected_w1 = ((int(geometry['send_flags']) << 30)
+                                   | (int(geometry['use_offset_binary']) << 29)
+                                   | (int(geometry['four_bits']) << 28)
+                                   | (geometry['frames_per_packet'] << 24))
+                    if int(row[1]) != expected_w1:
                         failures.append(f"[slot {slot} lane {lane}] packet {p}: "
-                                        f"w1={int(row[1]):#010x}, expected 0x42000000")
+                                        f"w1={int(row[1]):#010x}, expected {expected_w1:#010x}")
                     if int(row[-1]) != 0:
                         failures.append(f"[slot {slot} lane {lane}] packet {p}: "
                                         f"trailer {int(row[-1]):#010x}: "
