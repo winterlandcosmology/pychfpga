@@ -43,3 +43,10 @@ tmp_*
 /tests/test_deployment_scripts.py
 /data_processing
 ai_reports/
+# Site-local crate 012 run configs and test scripts (not part of the repository)
+/crate012_corr16_arpfix_docker.env
+/crate012_corr16_arpfix_docker.yaml
+/crate012_corr16_noise_docker.env
+/crate012_shuffle256_docker.env
+/crate012_shuffle256_docker.yaml
+/firmware_tests/ct_s256_data_flags_local.py
