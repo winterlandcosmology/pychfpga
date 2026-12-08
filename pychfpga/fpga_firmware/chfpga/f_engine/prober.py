@@ -24,7 +24,6 @@ class PROBER(MMI):
 
     # Memory-mapped control registers
     RESET = BitField(CONTROL, 0, 7, doc="Resets the module (including the FIFO)")
-    FIFO_RESET = BitField(CONTROL, 0, 6, doc="When '1', resets the data FIFO")
     SOURCE_SEL = BitField(CONTROL, 0, 5, doc="0 = source selector output (timestream), 1 = scaler output (spectrum)")
     PROBER_USER_FLAGS = BitField(CONTROL, 0, 2,
                                  doc="If True, returns user flags in last 4 bits captured from scaler")
@@ -42,15 +41,18 @@ class PROBER(MMI):
     SUB_PERIOD = BitField(CONTROL, 14, 0, width=5, doc="Capture additional frames every 2**(N+1) frames")
 
     # Memory-mapped status registers
-    _CAPTURE_FLAG = BitField(STATUS, 0x00, 7, doc="State of the CAPTURE flag in the incoming frame data (for debugging)")
-    _INHIBIT_DATA = BitField(STATUS, 0x00, 6, doc="Indicates if data capture in inhibited by a source transition")
     _CURRENT_SOURCE = BitField(STATUS, 0x00, 5, doc="Currently selected source")
     _DATA_FIFO_EMPTY = BitField(STATUS, 0x00, 4, doc="State of the DATA_FIFO_EMPTY signal (for debugging)")
     _DATA_FIFO_OVERFLOW = BitField(STATUS, 0x00, 3, doc="State of the DATA_FIFO_OVERFLOW signal (for debugging)")
     _DATA_FIFO_OVERFLOW_STICKY = BitField(STATUS, 0x00, 2, doc="State of the DATA_FIFO_OVERFLOW signal, stick to '1' when there us en aeeror until RESET=1 (for debugging)")
-    _DATA_FIFO_OVERFLOW = BitField(STATUS, 0x00, 1, doc="State of the header_FIFO_OVERFLOW signal (for debugging)")
+    OVERRUN = BitField(STATUS, 0x00, 1, doc="Sticks to '1' when a capture slot was skipped because the previous burst's readout had not finished. Cleared by RESET.")
 
-    TRIG_CTR = BitField(STATUS, 0x01, 0, width=8, doc="Number of frames")
+    SKIP_CTR = BitField(STATUS, 0x02, 0, width=16, doc=(
+        "Number of capture slots (primary-period frame 0 or a sub-period frame) skipped because the "
+        "previous burst's readout had not finished; slots inside a burst being captured are not "
+        "counted. Saturates at 0xFFFF, cleared by RESET. Counted in the ADC clock domain: read it "
+        "twice and accept matching values. Only in bitstreams built on or after 2026-12-07 "
+        "(chfpgalite 94f44ce4); older builds have a single STATUS byte and return garbage here."))
 
     DATA_BUFFER_CAPACITY = 4 # Number of full frames that fit in the data FIFO (2048 32-bit words, prober.vhd); informational
     # Time to send one capture packet: 2058 bytes at 1 byte/clock + the 255-clock inter-packet
@@ -67,10 +69,6 @@ class PROBER(MMI):
     def reset(self):
         """ Resets the module"""
         self.pulse_bit('RESET')
-
-    def reset_fifo(self):
-        """ Clears the data FIFO"""
-        self.pulse_bit('FIFO_RESET')
 
     DATA_SOURCE_TABLE = {
         'adc': 0,  # for old code. technically capature is done after funcgen
