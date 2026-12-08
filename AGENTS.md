@@ -243,10 +243,12 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   `start_data_capture`/array sync) clears both. SKIP_CTR crosses clock
   domains: read it twice and accept matching values. Older builds return
   garbage there, so `fpga_prober_skip_count` is gated on the firmware date.
-  Skips are expected whenever sub-captures are on: the capture just after a
-  period boundary comes ~16 ms after the previous one (39060-frame period),
-  so the late boards of a staggered send skip it (SN030, tmux 3, rate 13:
-  positions 10-15 skip 1 per period). Normal capture_rate 23 never skips.
+  With a 10 Hz baseline (39060-frame period) the capture just after a period
+  boundary comes ~16 ms after the previous one, so the late boards of a
+  staggered send skip it (SN030, tmux 3, rate 13: positions 10-15 skip 1 per
+  period; rate 14 failed). The shuffle256 example therefore uses 11.92 Hz
+  (exactly 32768 frames): 0 skips at tmux 3, rates 13 and 14 (SN030,
+  2026-12-08). Any nonzero SKIP_CTR there is a real fault.
 - One 0.5 s health pass misses intermittent single-link CRC faults (crate
   012, 2026-10-16: 2 CRC errors on one link in one pass, none in five
   later passes). `test_crate_health_soak` repeats the shared ct_health pass

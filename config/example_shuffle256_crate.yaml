@@ -17,21 +17,29 @@
 #     tmux_factor staggers the boards: send delay = tmux_factor x the board's position within
 #     its raw_acq server x 0.524 ms. A board needs ~1.2 ms to send its burst, so tmux_factor 3
 #     (1.57 ms) serializes the crate: the last board starts at 23.6 ms and is done by ~25 ms.
-#     The default may change after more testing.
-#   - compute_gains.data_capture.capture_rate sets the extra captures within each 100 ms period:
-#     every 2**(capture_rate + 1) frames of 2.56 us. 13 = 41.9 ms, i.e. ~3 bursts per 100 ms,
-#     ~0.5 Gb/s for a crate; 100 averages took 23 s. 10 (5.24 ms, 3.3 Gb/s) saturates 1 GbE:
-#     control replies are lost and fpga_master stops answering. fpga_master refuses a sub-period
-#     or period shorter than the staggered sends (naming the largest tmux_factor that fits). The
-#     capture after each period boundary comes sooner (~16 ms at rate 13), so the late boards
-#     still skip about 1 capture in 3 there: gains take longer for them, but complete.
+#   - baseline_capture_rate starts a capture period on every board; within a period,
+#     compute_gains.data_capture.capture_rate adds a capture every 2**(capture_rate + 1) frames
+#     of 2.56 us (13 = 41.9 ms, 14 = 83.9 ms), restarting at the next period. fpga_master
+#     refuses a sub-period or period shorter than the staggered sends (naming the largest
+#     tmux_factor that fits). 10 (5.24 ms, 3.3 Gb/s) saturates 1 GbE: control replies are lost
+#     and fpga_master stops answering.
+#   - baseline_capture_rate is 11.92 Hz, not 10, so the gain captures are evenly spaced: the
+#     period (1/11.92 s, truncated to a multiple of 4 frames) is exactly 32768 frames =
+#     2 x 2**14, a whole number of rate-13 and rate-14 sub-periods. With 10 Hz (39060 frames =
+#     2 x 16384 + 6292) the capture after each period boundary came only 16.1 ms after the
+#     previous one, shorter than the staggered sends: the late boards skipped it and their last
+#     burst overlapped the early boards' next one. At tmux_factor 3 on SN030 (2026-12-07) that
+#     doubled the gain time at rate 13 and failed every run at rate 14. At 11.92 Hz (SN030,
+#     2026-12-08, tmux_factor 3) no board skipped a capture and all 256 channels completed
+#     together: 100 averages took 5-6 s at rate 13 and 9-10 s at rate 14 (6 runs each). Keep
+#     the period a multiple of 2**(capture_rate + 1) frames when changing either value: 5.9603
+#     (65536 frames) is one too, 5.96 (65540) is not (the frame count is truncated).
 #   - Two crates: give each crate its own raw_acq server and host port, with these settings.
 #     On one shared 1 GbE port both crates must be on the same raw_acq server (positions are
-#     counted per server); 32 boards then need ~50 ms of sends, so expect more skipped captures
-#     and use capture_rate 14 or more.
-#   - The normal 10 Hz capture keeps the gain geometry (4 frames per burst): ~0.2 Gb/s per crate.
-#     REST set-data-capture can change the source and capture_rate on the fly; the 10 Hz
-#     baseline, the burst length and tmux_factor need a restart.
+#     counted per server); 32 boards then need ~50 ms of sends: use capture_rate 14.
+#   - The normal capture keeps the gain geometry (4 frames per burst): 11.92 bursts/s,
+#     ~0.2 Gb/s per crate. REST set-data-capture can change the source and capture_rate on the
+#     fly; the baseline rate, the burst length and tmux_factor need a restart.
 
 comet_broker: &comet_broker
     enabled: False
@@ -160,7 +168,8 @@ SHUFFLE256_CRATE:
 
         raw_data_capture:           # normal capture after the gain phase (source and rate only)
             capture_source: 'adc'
-            baseline_capture_rate: 10   # Hz; must equal compute_gains.data_capture
+            baseline_capture_rate: 11.92  # Hz (period = 32768 frames); must equal
+                                          # compute_gains.data_capture; see the header
             capture_rate: 23            # no extra sub-period captures
             tmux_factor: 3              # must equal compute_gains.data_capture; see the header
                                         # (the staggered sends must also fit this capture_rate)
@@ -188,14 +197,14 @@ SHUFFLE256_CRATE:
               - ['*']
             number_of_fft_averages: 100
             target: 2.1213203436
-            # Each capture attempt waits attempt_timeout s (100 averages took ~20 s on SN030);
+            # Each capture attempt waits attempt_timeout s (100 averages take ~5 s on SN030);
             # incomplete channels are captured again, up to max_attempts in total, then the
             # start (or REST compute-gains) fails naming the boards concerned.
             attempt_timeout: 120
             max_attempts: 2
             data_capture:
                 capture_source: scaler
-                baseline_capture_rate: 10
+                baseline_capture_rate: 11.92  # 32768 frames = 2 rate-13 sub-periods; see the header
                 capture_rate: 13        # 41.9 ms between bursts, 0.41 Gb/s per crate; see the header
                 tmux_factor: 3
                 scaler_cap_data_type: fft_full
