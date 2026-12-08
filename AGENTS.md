@@ -356,7 +356,9 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
 - Frame-time capture (`capture_frame_time_async`, every 10 s with IRIG-B
   sync): register 12 is now written from the IRIG-B source cached by
   `set_irigb_source_async` (a read-modify-write during an outage could write
-  a garbage source back), with a 0.5 s timeout and one re-arm. The frame
-  trigger `manual_event_sample_trig` has no clock-domain synchroniser in
-  `gpio.vhd` (the refclk trigger does); a likely cause of missed triggers,
-  not confirmed on SN0505 (0 misses in 200).
+  a garbage source back), re-armed every 50 ms up to 8 attempts
+  (`get_frame_number_async` goes through it too). Builds before 2026-12-07
+  miss ~20 % of triggers on some boards: the frame trigger
+  `manual_event_sample_trig` had no clock-domain synchroniser in `gpio.vhd`
+  (chfpgalite 6e6c1a33 adds it). On 12-07+ builds a "Frame time capture
+  failed (8 attempts ...)" log is a real fault.

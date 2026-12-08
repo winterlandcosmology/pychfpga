@@ -2060,7 +2060,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         t1 = await self.fpga_core_reg_read_async(self._IRIGB_TARGET1_ADDR)
         return bool(t1 & (1 << 31))
 
-    async def capture_frame_time_async(self, trig=True, format='nano', timeout=0.5):
+    async def capture_frame_time_async(self, trig=True, format='nano', timeout=0.05, attempts=8):
         """ Captures the IRIG-B of the first sample of the next frame coming
         out of the ADC data acquisition module.
 
@@ -2081,8 +2081,10 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         module (due to initial dropping of a few frames and the FIFO filling-
         delay).
 
-        NOTE4: The firmware occasionally misses the capture trigger, so on a timeout the capture
-        is re-armed once before giving up.
+        NOTE4: Builds before 2026-12-07 miss the capture trigger on ~20 % of attempts on some
+        boards (unsynchronized clock crossing). The trigger is re-armed after each `timeout`
+        seconds without a capture, up to `attempts` times, so a miss that survives all attempts on
+        a newer build points to a real fault.
         """
         if trig:
             # Register 12: bits 31:30 IRIG-B source, 29 refclk trigger, 28 frame trigger; the rest
@@ -2092,7 +2094,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             base = getattr(self, '_irigb_source_bits', None)
             if base is None:
                 base = (await self.fpga_core_reg_read_async(self._IRIGB_SAMPLE2_ADDR)) & 0xE0000000
-            for attempt in (1, 2):
+            for attempt in range(attempts):
                 await self.fpga_core_reg_write_async(self._IRIGB_SAMPLE2_ADDR, base)
                 await self.fpga_core_reg_write_async(self._IRIGB_SAMPLE2_ADDR, base | (1 << 28))
                 t0 = time.time()
@@ -2104,7 +2106,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                     break  # capture done
             else:
                 raise RuntimeError(
-                    f'Timeout while waiting for a Frame ({timeout} s, re-armed once). Is data '
+                    f'Timeout while waiting for a Frame ({attempts} attempts of {timeout} s). Is data '
                     'flowing out of the ADC data acquisition module?')
         event_number = await self.fpga_core_reg_read_async(self._IRIGB_EVENT_CTR_ADDR)
         event_number += (await self.fpga_core_reg_read_async(self._IRIGB_EVENT_CTR_ADDR2)) << 32
@@ -2117,17 +2119,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         """
         Return the number of the next frame passing through the system.
         """
-        w2 = await self.fpga_core_reg_read_async(self._IRIGB_SAMPLE2_ADDR)
-        await self.fpga_core_reg_write_async(self._IRIGB_SAMPLE2_ADDR, w2 & ~(1 << 28))
-        await self.fpga_core_reg_write_async(self._IRIGB_SAMPLE2_ADDR, w2 | (1 << 28))
-        t0 = time.time()
-        while not (await self.fpga_core_reg_read_async(self._IRIGB_TARGET1_ADDR)) & (1 << 30):
-            if time.time() - t0 > 1:
-                raise RuntimeError(
-                    'Timeout while waiting for a Frame. Is data flowing out '
-                    'of the ADC data acquisition module?')
-        event_number = await self.fpga_core_reg_read_async(self._IRIGB_EVENT_CTR_ADDR)
-        return event_number
+        return (await self.capture_frame_time_async(format='raw'))[0]
 
     async def capture_refclk_time_async(self, trig=True, format='nano'):
         """ Measures the time at which the next 10MHz reference clock rising
@@ -2164,7 +2156,7 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
 
     get_irigb_time_sync = async_to_sync(get_irigb_time_async)
     capture_refclk_time_sync = async_to_sync(capture_refclk_time_async)
-    get_frame_number_async = async_to_sync(get_frame_number_async)
+    get_frame_number_sync = async_to_sync(get_frame_number_async)
     is_irigb_before_trigger_time_sync = async_to_sync(is_irigb_before_trigger_time_async)
     set_irigb_trigger_time_sync= async_to_sync(set_irigb_trigger_time_async)
     set_irigb_source_sync = async_to_sync(set_irigb_source_async)
