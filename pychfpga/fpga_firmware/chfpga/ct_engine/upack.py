@@ -69,13 +69,14 @@ class UPACK(MMI):
         # self.crossbar_level = 1
         # self.NUMBER_OF_CROSSBAR_OUTPUTS = 1 # 1 physicala link, although we have up to 128 logical links
 
-        # define the default source parameters
+        # define the default source parameters. The MAC and IP addresses are replaced by a per-board
+        # address in init() (see set_source_address()).
         self.source_mac_addr = "00:5D:03:01:02:03"
         self.source_ip_addr = "10.70.0.1"
         self.source_ip_port = 41000
         self.targets = {
             0: dict(dest_mac_addr="FF:FF:FF:FF:FF:FF", dest_ip_addr="10.88.0.1", dest_ip_port=41001),
-            1: dict(dest_mac_addr="01:23:45:67:89:AB", dest_ip_addr="10.88.0.2", dest_ip_port=41002),
+            1: dict(dest_mac_addr="02:23:45:67:89:AB", dest_ip_addr="10.88.0.2", dest_ip_port=41002),
         }
         self.sacrificial_bins = list(range(128))  # bins locations used to store packet headers
 
@@ -106,7 +107,7 @@ class UPACK(MMI):
 
         # # Old version
         # self.playlist = [
-        #     (dict(dest_mac_addr=f"01:23:34:67:89:{i+1:02X}",
+        #     (dict(dest_mac_addr=f"02:23:34:67:89:{i+1:02X}",
         #           dest_ip_addr=f"10.88.0.{i+1}",
         #           dest_ip_port=41001),
         #      np.arange(bins_per_packet) + first_bin + bins_per_packet*i)
@@ -130,25 +131,69 @@ class UPACK(MMI):
         bin_map = make_bin_map()
             
         real_bins = [first_bin + n + number_of_packets * np.arange(bins_per_packet) for n in range(number_of_packets)]
-        # playlist = [(dict(dest_mac_addr=f"01:23:34:67:89:{(n % 16):02X}",
+        # playlist = [(dict(dest_mac_addr=f"02:23:34:67:89:{(n % 16):02X}",
         #                   dest_ip_addr=f"10.88.0.{(n % 16) + 1}",
         #                   dest_ip_port=41001
         #                   ),
         #              first_bin + n + number_of_packets * np.arange(bins_per_packet))
         #              for n in range(number_of_packets)]
 
-        playlist = [(dict(dest_mac_addr=f"01:23:34:67:89:{(n % 16):02X}",
+        playlist = [(dict(dest_mac_addr=f"02:23:34:67:89:{(n % 16):02X}",
                           dest_ip_addr=f"10.88.0.{(n % 16) + 1}",
                           dest_ip_port=41001
                           ),
                      bin_map[real_bins[n]])
                      for n in range(number_of_packets)]
         
+        # Give this board a unique source MAC/IP. Must be done before set_playlist(), which bakes
+        # the source address into the packet headers stored in the FPGA.
+        self.set_source_address()
+
         # Set the playlist to send data
         # self.set_playlist(playlist = playlist)
         self.set_playlist(playlist = playlist, sacrificial_bins = bin_map[np.arange(128)])
 
         self.TX_RESET = 0 # take the module out of reset. Packet transmisison starts.
+
+    def set_source_address(self):
+        """ Set a unique source MAC and IP address for this board.
+
+        The addresses are derived from the board's crate and slot numbers, which are the same IDs
+        used in the payload Source ID, so MAC, IP and Source ID always identify the same board:
+
+        - In a numbered crate:   MAC ``02:5D:03:00:<crate>:<slot>``, IP ``10.70.<crate>.<slot+1>``
+        - Otherwise (e.g. bench board), from the board serial number:
+                                 MAC ``02:5D:03:01:<sn_hi>:<sn_lo>``, IP ``10.71.<sn_hi>.<sn_lo>``
+
+        The ``02`` first byte marks the MAC as a locally administered unicast address, so it cannot
+        collide with a vendor-assigned NIC address. If neither crate/slot nor a numeric serial
+        number is available, the default address is kept and a warning is logged.
+
+        The packet headers are static, so :meth:`set_playlist` must be called after this method for
+        the new address to be used.
+        """
+        try:
+            crate, slot = self.fpga.get_id(numeric_only=True)
+        except RuntimeError:
+            crate = slot = None
+
+        if crate is not None:
+            if not (0 <= crate <= 0xFF and 0 <= slot <= 0xFE):
+                raise ValueError(f'{self!r}: crate {crate} / slot {slot} do not fit in the source MAC/IP address')
+            self.source_mac_addr = f"02:5D:03:00:{crate:02X}:{slot:02X}"
+            self.source_ip_addr = f"10.70.{crate}.{slot + 1}"
+        else:
+            serial = str(self.fpga.mb.serial or '').strip()
+            if not serial.isdigit() or int(serial) > 0xFFFF:
+                self.logger.warning(f'{self!r}: No crate/slot number nor numeric board serial number. '
+                                    f'Using the default source address {self.source_mac_addr} / {self.source_ip_addr}, '
+                                    'which may not be unique.')
+                return
+            sn = int(serial)
+            self.source_mac_addr = f"02:5D:03:01:{sn >> 8:02X}:{sn & 0xFF:02X}"
+            self.source_ip_addr = f"10.71.{sn >> 8}.{sn & 0xFF}"
+
+        self.logger.info(f'{self!r}: Source address set to MAC {self.source_mac_addr}, IP {self.source_ip_addr}')
 
     def set_bin_data(self, frame=0, bin=0, data=b'', bank=(0,1)):
         """ Set the bin data for one or more consecutive frames.
