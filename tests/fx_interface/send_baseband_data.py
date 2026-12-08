@@ -314,7 +314,7 @@ upack.RX_MASK_LOW_BINS = 1 # prevent F-Engine data to be written in the first bi
 
 real_bins = [first_bin + n + number_of_packets * np.arange(bins_per_packet) for n in range(number_of_packets)]
 
-playlist = [(dict(dest_mac_addr=f"01:23:34:67:89:{n + 1:02X}",
+playlist = [(dict(dest_mac_addr=f"02:23:34:67:89:{n + 1:02X}",
                   dest_ip_addr=f"10.88.0.{n + 1}",
                   dest_ip_port=41001
                   ),
