@@ -1318,3 +1318,59 @@ def test_udp_capture_data_goes_to_the_discard_port_until_raw_acq_gives_targets(m
             < board.calls.index("set_udp_data_target_address")
     else:
         assert sink not in board.calls
+
+
+def _full_listener():
+    """A local TCP listener whose accept queue is full: Linux drops new SYNs (a lost SYN)."""
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)  # the accept queue is full with two queued connections (not 0: that needs SYN cookies)
+    fill = [socket.create_connection(srv.getsockname(), timeout=2) for _ in range(2)]
+    return srv, fill
+
+
+def test_raw_acq_ping_waits_out_a_dropped_syn():
+    srv, fill = _full_listener()
+    receiver = raw_acq_receiver_mod.RawAcqReceiver()
+
+    async def ping():
+        # free the queue after 0.2 s: only the kernel's SYN retransmit (at 1 s) can then connect
+        asyncio.get_running_loop().call_later(0.2, lambda: srv.accept()[0].close())
+        return await receiver._ping_async(srv.getsockname())
+
+    try:
+        assert asyncio.run(ping())[0] == "127.0.0.1"
+    finally:
+        for f in fill:
+            f.close()
+        srv.close()
+
+
+def test_raw_acq_pings_run_concurrently_and_give_up_after_the_timeout():
+    import socket
+    import time
+    blocked, fill = _full_listener()
+    free = socket.socket()
+    free.bind(("127.0.0.1", 0))
+    free.listen(8)
+    receiver = raw_acq_receiver_mod.RawAcqReceiver()
+
+    async def pings():
+        return await asyncio.gather(
+            receiver._ping_async(blocked.getsockname(), timeout=0.5),
+            receiver._ping_async(blocked.getsockname(), timeout=0.5),
+            receiver._ping_async(free.getsockname(), timeout=0.5))
+
+    try:
+        t0 = time.monotonic()
+        results = asyncio.run(pings())
+        elapsed = time.monotonic() - t0
+    finally:
+        for f in fill:
+            f.close()
+        blocked.close()
+        free.close()
+    assert results[:2] == [None, None]
+    assert results[2][0] == "127.0.0.1"
+    assert elapsed < 0.95  # two 0.5 s timeouts in parallel, not one after the other

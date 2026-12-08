@@ -507,30 +507,33 @@ class RawAcqReceiver(object):
 
         return sock
 
-    async def _ping_async(self, addr, timeout=0.3):
+    async def _ping_async(self, addr, timeout=5):
         """
         Establish a TCP connection with `addr`  at and return the interface and local port used for the connection.
 
         Parameters:
             addr ((str, int) tuple): Address and port to which a TCP connection is made
-            timeout (fload): Time to wait before giving up on the connection
+            timeout (fload): Time to wait before giving up on the connection. It spans the
+                kernel's SYN retransmits (1 s, 3 s), so one or two lost SYNs to a busy ARM do
+                not fail the ping.
 
         Return:
             An (interface_address, local_port) if the connection is successful, None otherwise.
 
         """
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
+        s.setblocking(False)  # a blocking connect would stall the event loop and serialize the pings
         loop = asyncio.get_event_loop()
         # stream = tornado.iostream.IOStream(s)
 
         try:
-            await loop.sock_connect(s, addr)
+            await asyncio.wait_for(loop.sock_connect(s, addr), timeout)
             if_addr = s.getsockname()
-            s.close()
         except (socket.timeout, Exception) as e:
-            self.log.warn(f'Could not establish a TCP connection with {addr[0]}:{addr[1]}. Error is:\n {e}')
+            self.log.warn(f'Could not establish a TCP connection with {addr[0]}:{addr[1]}. Error is:\n {e!r}')
             if_addr = None
+        finally:
+            s.close()
 
         return if_addr
 
