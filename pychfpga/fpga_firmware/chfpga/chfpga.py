@@ -5762,10 +5762,16 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
             return metrics
         try:
             await self.clear_fpga_udp_errors()
+            # PROBER.SKIP_CTR exists only in builds from 2026-12-07 on (garbage on older ones)
+            skip_ctr = self.CAPTURE_TYPE == 'PROBER' and await self.get_fpga_firmware_timestamp() >= '2026-12-07'
             for i, chan in self.chan.items():
                 metrics.add('fpga_fft_overflow_count', value=chan.FFT.OVERFLOW_COUNT, chan=i)
                 metrics.add('fpga_scaler_overflow_count', value=chan.SCALER.STATS_SCALER_OVERFLOWS, chan=i)
                 metrics.add('fpga_adc_overflow_count', value=chan.SCALER.STATS_ADC_OVERFLOWS, chan=i)
+                if chan.PROBER and skip_ctr:
+                    skips = chan.PROBER.SKIP_CTR
+                    if skips == chan.PROBER.SKIP_CTR:  # differing reads: torn across the two bytes, skip this pass
+                        metrics.add('fpga_prober_skip_count', value=skips, chan=i)
                 if reset:
                     chan.FFT.reset_fft_overflow_count()
         except IOError as e:

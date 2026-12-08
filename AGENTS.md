@@ -230,6 +230,16 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   broken (8*lane+1 duplicated headers on lanes 1-7, data-polluted trailers
   that saturated CROSSBAR3's PACKET_ERROR_CTR unconditionally, ~1-in-30
   one-word-shifted captures) - do not chase those symptoms on sep24+.
+- Channelizer prober status (12-07+ ICE builds): `OVERRUN` (sticky) and
+  `SKIP_CTR` (16-bit, saturating) count capture slots skipped because the
+  previous burst's readout had not finished; RESET (and so every
+  `start_data_capture`/array sync) clears both. SKIP_CTR crosses clock
+  domains: read it twice and accept matching values. Older builds return
+  garbage there, so `fpga_prober_skip_count` is gated on the firmware date.
+  Skips are expected whenever sub-captures are on: the capture just after a
+  period boundary comes ~16 ms after the previous one (39060-frame period),
+  so the late boards of a staggered send skip it (SN030, tmux 3, rate 13:
+  positions 10-15 skip 1 per period). Normal capture_rate 23 never skips.
 - One 0.5 s health pass misses intermittent single-link CRC faults (crate
   012, 2026-10-16: 2 CRC errors on one link in one pass, none in five
   later passes). `test_crate_health_soak` repeats the shared ct_health pass
