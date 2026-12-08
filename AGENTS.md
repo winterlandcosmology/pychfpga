@@ -207,9 +207,16 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   The array-wide sync is `ca.sync(max_sync_time_difference=...)`; pass the
   limit explicitly (the provider-attribute fallback in
   chfpga_array_methods.sync is fixed but don't rely on it).
-- Corner-turn bitstreams, sep24 and later. The ICE default since 2026-12-05
-  is `chfpga_ice_ct_2026_12_04.bit`: the 12-03 build plus the ARP fix
-  (ICE corr16 section, control-link outages). The 12-03 build was the first
+- Corner-turn bitstreams, sep24 and later. The ICE default since 2026-12-07
+  is `chfpga_ice_ct_2026_12_07.bit`: the 12-04 build plus chfpgalite
+  a1e4310a (prober bursts start on a frame's first word), 6e6c1a33
+  (synchronized frame-time trigger), 5d31e5c0 (no 11-byte stray packet after
+  each prober burst: 40 packets/stream/s at 10 Hz, all 2058 B) and 94f44ce4
+  (prober SKIP_CTR, below). Verified on SN030 on 2026-12-07: staged
+  `ct_shuffle256_test.py` passed (soak aside: the known slot-6 link fault),
+  0/1000 single-attempt frame-time misses on every board, crate gain runs
+  complete. The 12-04 build (12-03 plus the ARP fix, ICE corr16 section)
+  superseded the 12-03 build, which was the first
   whose per-bin data-flags words carry the scaler (4-bit requantization)
   overflow flags. In shuffle256,
   data-flags word L of a bin holds inputs 32L..32L+31: bit c is source slot
