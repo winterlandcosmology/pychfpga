@@ -9,6 +9,10 @@ These preferences apply throughout this repository. Update this document when th
 - Do not add state flags to guard operations that the owning lifecycle cannot normally invoke.
 - Keep changes narrowly scoped. Preserve unrelated behavior and avoid opportunistic refactors during fixes or rollbacks.
 - Reuse established code paths and existing APIs when they already model the required operation.
+- Minimize new helpers: extend or repurpose existing functions and tools rather than adding new
+  helper functions, constants or modules.
+- Make the smallest code change that fixes the problem, and keep the original code's intent and
+  structure unless the user permits otherwise.
 
 ## Compatibility and naming
 
