@@ -11,7 +11,7 @@ import logging
 import numpy as np
 
 from .udp import Udp as UDP
-from .bsb_mmi import BSB_MMI, FpgaMmiException
+from .bsb_mmi import BSB_MMI, FpgaMmiException, with_link_lock
 # pychfpga.fpga_firmware.chfpga.chFPGA:  imported at runtime to prevent circular imports (chFPGA imports fpga_mmi)
 
 class TimeoutException(IOError):
@@ -88,6 +88,7 @@ class FPGAMmi(BSB_MMI):
         # self.fpga_port_number, self.interface_ip_addr, self.local_port_number)
         return f'{self.parent!r}.{self.__class__.__name__}({self.fpga_ip_addr})'
 
+    @with_link_lock
     def open(self):
         """
         Open control communication socket to FPGA
@@ -110,6 +111,7 @@ class FPGAMmi(BSB_MMI):
         # self.logger.info('   Opened control socket on %s:%i through interface %s'
         #                  % (self.fpga_ip_addr, self.local_port_number, self.interface_ip_addr))
 
+    @with_link_lock
     def close(self):
         """Closes the socket"""
         if self.udp:
@@ -207,6 +209,7 @@ class FPGAMmi(BSB_MMI):
                     trial += 1
         return (None, None)
 
+    @with_link_lock
     def flush(self, timeout=0.05):
         """Flushes the socket receive buffer."""
         old_timeout = self.udp.get_timeout()
@@ -221,6 +224,7 @@ class FPGAMmi(BSB_MMI):
             # print('Buffer is empty')
         self.udp.set_timeout(old_timeout)
 
+    @with_link_lock
     def set_timeout(self, timeout):
         """
         Sets the socket timeout value in seconds.
@@ -233,9 +237,11 @@ class FPGAMmi(BSB_MMI):
         """
         return self.udp.get_timeout()
 
+    @with_link_lock
     def send(self, data):
         self.udp.send(data)
 
+    @with_link_lock
     def recv(self):
         return self.udp.recv()
 
@@ -335,6 +341,7 @@ class FPGAMmi(BSB_MMI):
         return data[1:]
 
 
+    @with_link_lock
     def broadcast_read(self, addr, type=np.dtype('>u8'), timeout=.5):
         """
         Reads memory-mapped object from multiple FPGAs through a broadcast
