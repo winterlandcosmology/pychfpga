@@ -6,10 +6,11 @@ import re
 import struct
 import time
 import textwrap
+import threading
 from contextlib import contextmanager
 
 
-from .bsb_mmi import BSB_MMI
+from .bsb_mmi import BSB_MMI, with_link_lock
 
 class _TCPipePerf:
     """Collect and log TCPipe RPC and BSB aggregate timing statistics."""
@@ -97,6 +98,12 @@ class TCPipe:
         - Access to the ARM and FPGA firmware via AXI memory-mapped read/writes
         - Access to the FPGA firmware using a lightweight Byte-serial Bus protocol
         - Basic I2C read-write commands to access the board's hardware
+
+    Thread safety: the board replies to one request at a time, and replies are matched to requests by order
+    alone. ``self.lock`` (a re-entrant thread lock) is held for every request and its reply, and for every use of
+    the shared buffers and of the queue of batched writes, so any thread or task can use the link. The async
+    methods run the blocking ones in a worker thread (``asyncio.to_thread``), under the same lock. The FPGA
+    register interface (:class:`TCPipe_BSB_MMI`) uses this same lock.
     """
 
     RPC_PREFIX = 0xCC
@@ -322,13 +329,17 @@ class TCPipe:
         self.log.debug(f'{self!r}: Opened TCPipe socket from local address{self.sock.getsockname()} to remote address {self.hostname}:{self.port}')
         self.bsb_sent_ctr = 0
         self.perf = _TCPipePerf(self, self.RPC_PERF_LOG_INTERVAL) if log_performance else None
-        self._bsb_aggregate_ctx_depth = 0
+        # Nesting depth of aggregate_commands(), kept per thread so that one thread's batch does not hold back
+        # another thread's writes. The queue itself is shared, and always used under self.lock.
+        self._bsb_aggregate_local = threading.local()
         self._bsb_agg_pending = []
         self._bsb_agg_pending_tx = 0
         self._bsb_aggregate_max_cmds = 512
         self._bsb_aggregate_max_tx_bytes = 64 * 1024
-        # Serializes async socket use (bitstream send and async RPCs) so the
-        # socket is not left non-blocking for a concurrent sync RPC.
+        # One request and its reply at a time, from any thread (see the class docstring)
+        self.lock = threading.RLock()
+        # Async lock returned by chFPGA.mmi_lock(), which async tasks can hold around a sequence of accesses. The
+        # requests themselves no longer use it (they use self.lock).
         self._sock_lock = asyncio.Lock()
 
         self.check_tcpipe_version()
@@ -336,6 +347,7 @@ class TCPipe:
     def __repr__(self):
         return f'TCPipe({self.hostname}:{self.port})'
 
+    @with_link_lock
     def close(self):
         try:
             self._bsb_batch_write_flush()
@@ -363,6 +375,7 @@ class TCPipe:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.sendto(TCPipe.REBOOT_PAYLOAD, (hostname, port))
 
+    @with_link_lock
     def reboot(self, port=None):
         """Reboot the board by sending the UDP ``REBOOT`` command.
 
@@ -386,6 +399,7 @@ class TCPipe:
             pass
         self.sock = None
 
+    @with_link_lock
     def _rpc_write_read(self, rpc_id, payload=b'', read_length=None, read_until=None, timeout=None):
         """Execute a RPC command and return the reply.
 
@@ -485,144 +499,19 @@ class TCPipe:
         tx_payload[4:tx_len] = payload
         return tx_payload, tx_len
 
-    async def _recv_exact_locked_async(self, nbytes):
-        """Read exactly ``nbytes``. Caller holds ``_sock_lock``; socket non-blocking."""
-        if nbytes == 0:
-            return b''
-        loop = asyncio.get_running_loop()
-        buf = bytearray(nbytes)
-        view = memoryview(buf)
-        got = 0
-        while got < nbytes:
-            chunk = await loop.sock_recv(self.sock, nbytes - got)
-            if not chunk:
-                raise ConnectionResetError('TCPipe connection closed by peer')
-            view[got:got + len(chunk)] = chunk
-            got += len(chunk)
-        return bytes(buf)
-
-    async def _drain_socket_buffer_locked_async(self, quiet=0.0, max_time=None):
-        """Discard leftover command-stream bytes. Caller holds ``_sock_lock``."""
-        if self.sock is None:
-            return 0
-        discarded = 0
-        loop = asyncio.get_running_loop()
-        while True:
-            try:
-                data = self.sock.recv(4096)
-            except (BlockingIOError, InterruptedError, TimeoutError, socket.timeout):
-                break
-            except (ConnectionResetError, ConnectionAbortedError):
-                return discarded
-            if not data:
-                return discarded
-            discarded += len(data)
-        if not quiet:
-            return discarded
-        if max_time is None:
-            max_time = self.RPC_DRAIN_MAX_S
-        deadline = time.perf_counter() + max_time
-        while True:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
-                break
-            wait = quiet if remaining > quiet else remaining
-            try:
-                data = await asyncio.wait_for(
-                    loop.sock_recv(self.sock, 4096), timeout=wait)
-            except asyncio.TimeoutError:
-                break
-            except (ConnectionResetError, ConnectionAbortedError):
-                break
-            if not data:
-                break
-            discarded += len(data)
-        return discarded
-
-    async def _rpc_xfer_locked_async(
-            self, tx_payload, read_length=None, read_until=None):
-        """Send one RPC and read the reply. Lock held; socket non-blocking."""
-        loop = asyncio.get_running_loop()
-        start_time = time.perf_counter()
-        await loop.sock_sendall(self.sock, tx_payload)
-        send_done_time = time.perf_counter()
-        if read_until is not None:
-            reply = bytearray()
-            while True:
-                chunk = await loop.sock_recv(self.sock, 1024)
-                if not chunk:
-                    raise ConnectionResetError('TCPipe connection closed by peer')
-                reply += chunk
-                if reply.endswith(read_until):
-                    recv_done_time = time.perf_counter()
-                    return bytes(reply), len(reply), start_time, send_done_time, recv_done_time
-        if read_length is not None:
-            reply = await self._recv_exact_locked_async(read_length)
-            recv_done_time = time.perf_counter()
-            return reply, len(reply), start_time, send_done_time, recv_done_time
-        chunk = await loop.sock_recv(self.sock, len(self.rx_buf))
-        recv_done_time = time.perf_counter()
-        return chunk, len(chunk), start_time, send_done_time, recv_done_time
-
-    async def _rpc_write_read_locked_async(
-            self, rpc_id, payload=b'', read_length=None, read_until=None,
-            timeout=None):
-        """Async RPC body. Caller must hold ``_sock_lock``."""
-        if self._bsb_agg_pending:
-            await self._bsb_batch_write_flush_locked_async()
-        tx_payload, tx_len = self._build_rpc_tx_payload(rpc_id, payload)
-        old_timeout = self.sock.gettimeout()
-        self.sock.setblocking(False)
-        try:
-            try:
-                xfer = self._rpc_xfer_locked_async(
-                    tx_payload, read_length=read_length, read_until=read_until)
-                if timeout:
-                    reply, rx_len, start_time, send_done_time, recv_done_time = (
-                        await asyncio.wait_for(xfer, timeout=timeout))
-                else:
-                    reply, rx_len, start_time, send_done_time, recv_done_time = (
-                        await xfer)
-            except asyncio.TimeoutError:
-                discarded = await self._drain_socket_buffer_locked_async(
-                    quiet=self.RPC_DRAIN_QUIET_S,
-                    max_time=self.RPC_DRAIN_MAX_S)
-                self.log.warning(
-                    '%r: RPC %s timed out; discarded %d leftover command-stream bytes',
-                    self, rpc_id, discarded)
-                raise TimeoutError(
-                    f'{self!r}: RPC {rpc_id} timed out after {timeout} s')
-        finally:
-            self.sock.setblocking(True)
-            self.sock.settimeout(old_timeout)
-        if self.perf:
-            self.perf.record_rpc(
-                rpc_id=rpc_id,
-                tx_len=tx_len,
-                rx_len=rx_len,
-                send_s=send_done_time - start_time,
-                recv_s=recv_done_time - send_done_time,
-                total_s=recv_done_time - start_time)
-        if read_length is not None and rx_len != read_length:
-            raise IOError(
-                f'{self!r}: RPC {rpc_id} received {rx_len} bytes instead of '
-                f'{read_length} bytes')
-        return reply
-
     async def _rpc_write_read_async(
             self, rpc_id, payload=b'', read_length=None, read_until=None,
             timeout=None):
-        """Async variant of :meth:`_rpc_write_read` using non-blocking sockets.
+        """Async variant of :meth:`_rpc_write_read`.
 
-        Serializes with other async socket users via ``_sock_lock``. Do not
-        interleave sync RPCs on the same TCPipe while an async RPC is in
-        flight.
+        Runs the blocking RPC in a worker thread, under ``self.lock``, so the event loop stays free while the
+        board answers, and the request cannot be interleaved with any other on this link.
         """
-        async with self._sock_lock:
-            return await self._rpc_write_read_locked_async(
-                rpc_id, payload, read_length=read_length,
-                read_until=read_until, timeout=timeout)
+        return await asyncio.to_thread(
+            self._rpc_write_read, rpc_id, payload, read_length=read_length,
+            read_until=read_until, timeout=timeout)
 
+    @with_link_lock
     def bsb_write_read(self, data, read_length=None):
         """ Writes `data` to the FPGA firmware Byte-serial bus and return reply.
 
@@ -662,6 +551,7 @@ class TCPipe:
             return 1 + (1 << ((data[0] >> 3) & 0x03))
         return 1
 
+    @with_link_lock
     def bsb_batch_write(self, commands):
         """Execute multiple write-only BSB transfers in one ``bsb_batch_write`` RPC.
 
@@ -677,6 +567,7 @@ class TCPipe:
             return b''
         return self._bsb_batch_write_flush()
 
+    @with_link_lock
     def _bsb_batch_write_now(self, commands):
         """Send write-only BSB commands immediately with the batch-write RPC.
 
@@ -724,100 +615,22 @@ class TCPipe:
 
 
     async def bsb_write_read_async(self, data, read_length=None):
-        """Async variant of :meth:`bsb_write_read`."""
-        if self._bsb_agg_pending:
-            await self._bsb_batch_write_flush_async()
-        if read_length is None:
-            read_length = self._bsb_write_read_reply_len(data)
-        reply = await self._rpc_write_read_async(
-            self.RPC_BSB_WRITE_READ, data, read_length=read_length)
-        self.bsb_sent_ctr += 1
-        return reply
+        """Async variant of :meth:`bsb_write_read` (runs it in a worker thread)."""
+        return await asyncio.to_thread(self.bsb_write_read, data, read_length)
 
     async def bsb_batch_write_async(self, commands):
-        """Async variant of :meth:`bsb_batch_write`."""
-        for cmd in commands:
-            await self._bsb_batch_write_enqueue_async(cmd)
-        if self._bsb_aggregate_active():
-            return b''
-        return await self._bsb_batch_write_flush_async()
+        """Async variant of :meth:`bsb_batch_write` (runs it in a worker thread).
 
-    async def _bsb_batch_write_now_locked_async(self, commands):
-        """Send write-only BSB commands. Caller holds ``_sock_lock``."""
-        n = len(commands)
-        parts = [n.to_bytes(2, 'little')]
-        for c in commands:
-            if isinstance(c, memoryview):
-                c = c.tobytes()
-            elif not isinstance(c, (bytes, bytearray)):
-                c = bytes(c)
-            lc = len(c)
-            if lc >= 65536:
-                raise ValueError(f'BSB batch pack: command length {lc} must fit in 16 bits')
-            parts.append(lc.to_bytes(2, 'little'))
-            parts.append(c)
-        payload = b''.join(parts)
-        reply = await self._rpc_write_read_locked_async(
-            self.RPC_BSB_BATCH_WRITE, payload, read_length=1 + n)
-        if len(reply) == 1:
-            if reply[0] == 0xFF:
-                raise IOError(f'{self!r}: BSB batch RPC failed (protocol/parse error on board)')
-            raise IOError(
-                f'{self!r}: BSB batch RPC failed at command index {reply[0] - 1} '
-                f'(1-based status code {reply[0]})')
-        if len(reply) != 1 + n:
-            raise IOError(
-                f'{self!r}: BSB batch RPC expected {1 + n} reply bytes, got {len(reply)}')
-        if reply[0] != 0:
-            if reply[0] == 0xFF:
-                raise IOError(f'{self!r}: BSB batch RPC failed (protocol/parse error on board)')
-            raise IOError(
-                f'{self!r}: BSB batch RPC failed at command index {reply[0] - 1} '
-                f'(1-based status code {reply[0]})')
-        self.bsb_sent_ctr += n
-        return reply[1:]
-
-    async def _bsb_batch_write_flush_locked_async(self):
-        """Flush queued BSB writes. Caller holds ``_sock_lock``."""
-        if not self._bsb_agg_pending:
-            return b''
-        cmds = list(self._bsb_agg_pending)
-        self._bsb_agg_pending.clear()
-        self._bsb_agg_pending_tx = 0
-        try:
-            t0 = time.perf_counter()
-            reply = await self._bsb_batch_write_now_locked_async(cmds)
-            if self.perf:
-                self.perf.record_aggregate_flush(len(cmds), time.perf_counter() - t0)
-            return reply
-        except Exception:
-            self._bsb_agg_pending = cmds + self._bsb_agg_pending
-            self._bsb_agg_pending_tx = sum(4 + len(x) for x in self._bsb_agg_pending)
-            raise
+        Note: the batching depth of :meth:`aggregate_commands` is kept per thread, so commands sent this way are
+        not held back by an ``aggregate_commands()`` block of the calling task.
+        """
+        return await asyncio.to_thread(self.bsb_batch_write, list(commands))
 
     async def _bsb_batch_write_flush_async(self):
-        """Async variant of :meth:`_bsb_batch_write_flush`."""
-        async with self._sock_lock:
-            return await self._bsb_batch_write_flush_locked_async()
+        """Async variant of :meth:`_bsb_batch_write_flush` (runs it in a worker thread)."""
+        return await asyncio.to_thread(self._bsb_batch_write_flush)
 
-    async def _bsb_batch_write_enqueue_async(self, cmd):
-        """Enqueue a write-only BSB command, flushing asynchronously if full."""
-        if isinstance(cmd, memoryview):
-            cmd = cmd.tobytes()
-        elif not isinstance(cmd, (bytes, bytearray)):
-            cmd = bytes(cmd)
-        fs = 4 + len(cmd)
-        if fs > self._bsb_aggregate_max_tx_bytes:
-            raise ValueError(
-                f'{self!r}: BSB command of {len(cmd)} bytes (+ framing) exceeds '
-                f'aggregate max tx {self._bsb_aggregate_max_tx_bytes}')
-        while self._bsb_agg_pending and (
-                len(self._bsb_agg_pending) >= self._bsb_aggregate_max_cmds
-                or self._bsb_agg_pending_tx + fs > self._bsb_aggregate_max_tx_bytes):
-            await self._bsb_batch_write_flush_async()
-        self._bsb_agg_pending.append(bytes(cmd))
-        self._bsb_agg_pending_tx += fs
-
+    @with_link_lock
     def _drain_socket_buffer(self, quiet=0.0, max_time=None):
         """Discard leftover bytes on the command TCP stream.
 
@@ -876,6 +689,7 @@ class TCPipe:
             self.sock.settimeout(old_timeout)
         return discarded
 
+    @with_link_lock
     def _recv_exact(self, nbytes, timeout=None):
         """Read exactly ``nbytes`` from the RPC stream socket."""
         if nbytes == 0:
@@ -898,6 +712,7 @@ class TCPipe:
                 self.sock.settimeout(old_timeout)
         return bytes(buf)
 
+    @with_link_lock
     def get_rpc_functions(self):
         """ Fetches the list of functions provided by the platform processor.
 
@@ -937,6 +752,15 @@ class TCPipe:
         self.log.debug('%s: BSB aggregate flushes will use bsb_batch_write RPC', self)
 
 
+    @property
+    def _bsb_aggregate_ctx_depth(self):
+        """Nesting depth of :meth:`aggregate_commands` in the current thread."""
+        return getattr(self._bsb_aggregate_local, 'depth', 0)
+
+    @_bsb_aggregate_ctx_depth.setter
+    def _bsb_aggregate_ctx_depth(self, value):
+        self._bsb_aggregate_local.depth = value
+
     def _bsb_aggregate_active(self):
         return self._bsb_aggregate_ctx_depth > 0
 
@@ -951,6 +775,9 @@ class TCPipe:
 
         Application code should use ``fpga.mmi.aggregate_commands()`` (see
         :class:`TCPipe_BSB_MMI`) rather than calling this on TCPipe directly.
+
+        The nesting is counted per thread: writes made by other threads (e.g. a worker thread started from inside
+        the block) are not held back. They flush the queue first, so the order of the writes on the link is kept.
         """
         self._bsb_aggregate_ctx_depth += 1
         try:
@@ -961,6 +788,7 @@ class TCPipe:
             if self.perf:
                 self.perf.log_aggregate_summary()
 
+    @with_link_lock
     def _bsb_batch_write_flush(self):
         """Send all queued write-only BSB commands with the required batch-write RPC."""
         if not self._bsb_agg_pending:
@@ -980,6 +808,7 @@ class TCPipe:
             self._bsb_agg_pending_tx = sum(4 + len(x) for x in self._bsb_agg_pending)
             raise
 
+    @with_link_lock
     def _bsb_batch_write_enqueue(self, cmd):
         """ Enqueue a write-only BSB command for aggregation.
 
@@ -1438,10 +1267,8 @@ class TCPipe:
     async def set_fpga_bitstream_async(self, data, crc=0, timeout=40):
         """Programs the FPGA with the provided bitstream.
 
-        Uses a non-blocking ``sock_sendall`` so other boards' bitstream
-        uploads can run concurrently on the same event loop. The socket is
-        restored to blocking mode before return so subsequent RPCs are
-        unchanged.
+        The upload runs in a worker thread, under the link lock, so other boards'
+        uploads run at the same time and the event loop stays free.
 
         Parameters:
 
@@ -1452,19 +1279,21 @@ class TCPipe:
 
         assert len(data) == 34437356, "ZU27/28/47/48 bitstream should be 34437356 bytes long"
 
-        loop = asyncio.get_running_loop()
+        await asyncio.to_thread(self._send_bitstream, data, crc, timeout)
+
+    @with_link_lock
+    def _send_bitstream(self, data, crc, timeout):
+        """Send the bitstream on the command stream (blocking). See :meth:`set_fpga_bitstream_async`."""
         old_timeout = self.sock.gettimeout()
-        async with self._sock_lock:
-            self.sock.setblocking(False)
-            try:
-                await asyncio.wait_for(loop.sock_sendall(self.sock, data), timeout=timeout)
-                self.firmware_crc = crc
-            except Exception:
-                self.firmware_crc = None
-                raise
-            finally:
-                self.sock.setblocking(True)
-                self.sock.settimeout(old_timeout)
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.sendall(data)
+            self.firmware_crc = crc
+        except Exception:
+            self.firmware_crc = None
+            raise
+        finally:
+            self.sock.settimeout(old_timeout)
 
     def get_fpga_bitstream_crc(self):
         return self.firmware_crc
@@ -2404,6 +2233,8 @@ class TCPipe_BSB_MMI(BSB_MMI):
 
         super().__init__()
         self.tcpipe = tcpipe
+        # The FPGA registers and every other TCPipe RPC share one connection, so they share one lock
+        self.lock = tcpipe.lock
         self.send_counter = 0
         self.recv_counter = 0
 
