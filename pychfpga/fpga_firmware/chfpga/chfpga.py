@@ -1861,18 +1861,29 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         return valid_source
 
     def mmi_lock(self):
-        """Return the asyncio lock that serializes accesses to the command link of this board.
+        """Return the asyncio lock that async tasks hold around a sequence of accesses to this board.
 
-        Blocking register accesses made from a worker thread (``asyncio.to_thread``), and long
-        sequences of blocking accesses made from the event loop, must hold this lock
-        (``async with self.mmi_lock():``) so they do not interleave on the same socket. The lock is
-        not reentrant.
+        Every single register access is already safe from any thread or task: the link holds its own thread
+        lock (:meth:`link_lock`) for each request and its reply. This asyncio lock is for **sequences** of
+        accesses that other tasks should not split, e.g. writing a channel's gains (``async with
+        self.mmi_lock():``). It only orders the tasks that take it. Code in a worker thread that needs a sequence
+        to be atomic against everyone should also hold :meth:`link_lock` around it. The lock is not reentrant.
         """
         lock = getattr(getattr(self.mb, 'tcpipe', None), '_sock_lock', None)
         if lock is None:
             # Platforms that do not use TCPipe
             lock = self.__dict__.setdefault('_local_mmi_lock', asyncio.Lock())
         return lock
+
+    def link_lock(self):
+        """Return the thread lock of this board's command link.
+
+        Held automatically for each register access, from any thread. Hold it explicitly (``with
+        self.link_lock():``) around a sequence of accesses that no other caller, in any thread or task, may
+        split, e.g. "select a gain page, then write it". It is re-entrant. Hold it only in blocking code (e.g. a
+        function run with ``asyncio.to_thread``): on the event loop, waiting for it blocks every task.
+        """
+        return self.mmi.lock
 
     def _program_irigb_trigger_sync(self, y, d, h, m, s, ss):
         """Program the IRIG compare target in one blocking burst."""
@@ -2329,15 +2340,10 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
         *before* the PFB/FFT, so it is ahead of the SCALER by the latency of the FFT (about 5 frames on
         CHORD). The frame numbers themselves are the same on both sides of the FFT.
 
-        The register accesses run directly on the event loop, not in a worker thread
-        (``asyncio.to_thread``). Blocking calls made on the event loop by other code (e.g. fpga_master's
-        metrics) do not take :meth:`mmi_lock`, and TCPipe's blocking RPCs have no lock of their own, so a
-        worker thread here could interleave its requests with theirs on the same socket. The board then
-        replies "BSB batch RPC failed (protocol/parse error on board)". Running on the event loop, nothing
-        else can run between these accesses. The cost is that the event loop is blocked for the call: about
-        6 register accesses (a few ms) normally; up to `timeout` if no frame comes out of the ADC data
-        acquisition module, or up to the TCPipe socket timeout if the board does not answer. The value
-        returned and the time the read takes are the same as with a worker thread.
+        The register accesses run directly on the event loop, not in a worker thread, so nothing else can
+        run between them. The cost is that the event loop is blocked for the call: about 6 register accesses
+        (a few ms) normally; up to `timeout` if no frame comes out of the ADC data acquisition module, or up
+        to the link timeout if the board does not answer.
 
         This is meant for single-board reads (the gain switching reads board 0 only: all boards share
         frame numbers after an IRIG-B or trigger sync). Called on all the boards of an array it runs one
