@@ -3,11 +3,27 @@ Generate read/write command to access the FPGA's memory-mapped registers through
 Is meant to be be inherited by an interface class that provides a _send_command() method that does the actual data transfer.
 """
 
+import functools
+import threading
+
 import numpy as np
 from contextlib import contextmanager
 
 class FpgaMmiException(IOError):
     pass
+
+
+def with_link_lock(method):
+    """Run `method` while holding the link lock of its object (``self.lock``).
+
+    Used on every method that sends a request on a board's command link or uses its shared buffers, so that one
+    request and its reply are never interleaved with another, whatever thread or task makes them.
+    """
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class BSB_MMI:
@@ -27,6 +43,12 @@ class BSB_MMI:
     The read/write methods determine the target and select the appropriate operation code based on the upper bits of the address.
 
     This class shall be inherited by a class tha tprovides the _send_command() method to send/receive the packets created and decoded by this class.
+
+    Thread safety: ``self.lock`` (a re-entrant thread lock) is held during every read, write and flush, so the
+    board's link and the shared buffers below are used by one caller at a time, from any thread or task. A
+    sequence of accesses that must not be split by other callers (e.g. select a page, then write it) can hold
+    the same lock around the whole sequence: ``with mmi.lock: ...``. Subclasses whose link is shared with other
+    users (e.g. TCPipe) replace ``self.lock`` with the lock of that link.
     """
 
     # Define address ranges of various targets. That will be used to map to the proper command.
@@ -64,6 +86,9 @@ class BSB_MMI:
     
         self.error_counter = 0
 
+        # One request and its reply at a time on this link, from any thread (see the class docstring)
+        self.lock = threading.RLock()
+
     @contextmanager
     def aggregate_commands(self):
         """Coalesce write-only BSB transactions until exit, then flush.
@@ -98,6 +123,7 @@ class BSB_MMI:
         """
         raise NotImplementedError('Subclass must define the send method')
 
+    @with_link_lock
     def read(self, addr, type, length,
              timeout=None, retry=None, resync=True):
         """
@@ -216,6 +242,7 @@ class BSB_MMI:
         else:
             return bytes(data)
 
+    @with_link_lock
     def write(self, addr, data, mask=None, retry=None, resync=True):
         """
         Writes byte(s) to memory-mapped registers in the FPGA.
