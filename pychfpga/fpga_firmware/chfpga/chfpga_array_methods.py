@@ -112,7 +112,9 @@ class chFPGAArrayMethods(ArrayMethods):
                     sync_ctr_before = self.ib.REFCLK.SYNC_CTR
 
                 self.sync_timestamps = []
-                self.sync_timestamp = None
+                # Frame 0 time is array state: fpga_master (raw_acq start,
+                # /get-frame0-time, /get-gps-time) reads FPGAArray.sync_timestamp.
+                self.fpga_array.sync_timestamp = None
 
                 if self.sync_method in self.TRIG_SYNC_METHODS:
                     self.sync_master.generate_sync()
@@ -186,7 +188,7 @@ class chFPGAArrayMethods(ArrayMethods):
 
                 if self.sync_method in self.IRIGB_SYNC_METHODS:
                     self.sync_timestamps = ts = self.ib.get_irigb_time_sync(trig=False, format='raw')
-                    self.sync_timestamp = ts[0]
+                    self.fpga_array.sync_timestamp = ts[0]
 
                     delta_ts = max(ts.nano) - min(ts.nano)
                     irigb_times = '\n'.join(
