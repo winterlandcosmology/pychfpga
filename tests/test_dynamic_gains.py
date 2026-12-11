@@ -4,8 +4,10 @@ The fake SCALER models the behavior of hdl/chan/scaler.vhd: 32-bit frame counter
 end of the frame whose number is exactly equal to the target, reset of the counter and bank on SYNC.
 """
 import asyncio
+import threading
 import json
 import logging
+import time
 import types
 
 import numpy as np
@@ -171,11 +173,16 @@ class Clock:
         self.frame = frame
         self.per_access = per_access
         self.scalers = []
+        self._lock = threading.RLock()  # the boards are written from several worker threads at once
 
     def access(self):
         self.advance(self.per_access)
 
     def advance(self, n):
+        with self._lock:
+            self._advance(n)
+
+    def _advance(self, n):
         n = int(n)
         end = self.frame + n
         # Only the frames where something can happen need to be simulated
@@ -218,6 +225,10 @@ class FakeBoard:
     def mmi_lock(self):
         self._lock = self._lock or asyncio.Lock()
         return self._lock
+
+    def link_lock(self):
+        self._link_lock = getattr(self, '_link_lock', None) or threading.RLock()
+        return self._link_lock
 
     def get_id(self, ch=None):
         return (0, self.slot) if ch is None else (0, self.slot, ch)
@@ -513,6 +524,72 @@ def test_read_back_detects_corruption_and_is_optional(hw):
     assert info['read_back_time'] is None
 
 
+def _track_concurrency(hw, delay=0.002):
+    """Make every gain RAM write and read take `delay` and record how many boards were busy at once."""
+    state = types.SimpleNamespace(busy=set(), max_busy=0, lock=threading.Lock())
+
+    def tracked(fn, board):
+        def call(*args, **kwargs):
+            with state.lock:
+                state.busy.add(board)
+                state.max_busy = max(state.max_busy, len(state.busy))
+            try:
+                time.sleep(delay)
+                return fn(*args, **kwargs)
+            finally:
+                with state.lock:
+                    state.busy.discard(board)
+        return call
+
+    for mb in hw.array.ib:
+        for ch in mb.get_channelizers():
+            s = ch.SCALER
+            s.__dict__['write_ram'] = tracked(s.write_ram, mb.slot)
+            s.__dict__['get_gain_table'] = tracked(s.get_gain_table, mb.slot)
+    return state
+
+
+def test_write_and_read_back_run_all_boards_at_once(hw):
+    state = _track_concurrency(hw)
+    info = run(hw.array.schedule_gains_async(array_gains(hw), hw.clock.frame + 600 * SEC))
+    assert state.max_busy == len(hw.array.ib)
+    assert info['read_back_time'] is not None
+    actual = run(hw.array.read_gain_bank_async(info['bank']))
+    for cid, (glin, _) in array_gains(hw).items():
+        np.testing.assert_array_equal(actual[cid], glin)
+
+
+def test_parallel_boards_can_be_limited(hw, monkeypatch):
+    monkeypatch.setattr(type(hw.array), 'MAX_PARALLEL_BOARDS', 1)
+    state = _track_concurrency(hw)
+    run(hw.array.schedule_gains_async(array_gains(hw), hw.clock.frame + 600 * SEC))
+    assert state.max_busy == 1
+
+
+def test_failed_board_is_named_and_others_finish(hw):
+    bad_board = hw.array.ib[1]
+    s = bad_board.chan[0].SCALER
+
+    def broken(addr, data):
+        raise IOError('simulated link error')
+    s.__dict__['write_ram'] = broken
+    before = {id(x): bytes(x.words) for x in hw.scalers}
+    with pytest.raises(RuntimeError, match=r'Could not write the gains on 1 of 3 boards: \(0, 1\)'):
+        run(hw.array.schedule_gains_async(array_gains(hw), hw.clock.frame + 60 * SEC))
+    # Nothing was armed, and the other boards were written (their inactive bank changed)
+    assert not any(x._r['SYNCHRONIZE_GAIN_BANK'] for x in hw.scalers)
+    other = [ch.SCALER for mb in hw.array.ib if mb is not bad_board for ch in mb.get_channelizers()]
+    assert all(bytes(x.words) != before[id(x)] for x in other)
+
+
+def test_read_back_names_the_bad_channel(hw):
+    s = hw.array.ib[2].chan[1].SCALER
+    original = s.write_ram
+    s.__dict__['write_ram'] = lambda addr, data: original(addr, bytes(len(data)))
+    with pytest.raises(RuntimeError, match=r'\(0, 2, 1\)'):
+        run(hw.array.schedule_gains_async(array_gains(hw), hw.clock.frame + 60 * SEC))
+
+
 def test_partial_arm_is_cancelled(hw):
     hw.scalers[-1].__dict__['fail_arm'] = True
     with pytest.raises(GainSwitchError):  # the bad board cannot be cancelled either
@@ -613,6 +690,7 @@ def master(hw, archive, monkeypatch):
     m.config = Conf(fpga=Conf())
     cids = hw.array.get_channel_ids()
     m._chan_id_to_serial_number = lambda cid: f'in{cids.index(cid):02d}'
+    m.set_reference_gains('reference')
     real_sleep = asyncio.sleep
 
     async def sleep(t, *a):
@@ -629,7 +707,7 @@ def test_master_cycle(hw, master):
         for k in range(10):
             uid = ('gnss0', 'gnss1', 'gnss2', 'gnss3', 'reference')[k % 5]
             frame = hw.clock.frame + 300 * SEC
-            info = await master.schedule_gains(uid, frame)
+            info = await master.schedule_gains_with_update_id(uid, frame)
             assert info['bank'] == (k + 1) % 2 and master.gains_pending['update_id'] == uid
             assert master.gains_uid != uid
             st = await master.get_gain_switch_status()
@@ -652,7 +730,7 @@ def test_master_schedule_errors_change_nothing(hw, master, uid, frame, exc):
     async def go():
         await master.load_gains('reference')
         with pytest.raises(exc):
-            await master.schedule_gains(uid, frame if frame is None else hw.clock.frame + frame * SEC)
+            await master.schedule_gains_with_update_id(uid, frame if frame is None else hw.clock.frame + frame * SEC)
         assert master.gains_uid == 'reference' and not master.gains_pending and not master.gain_fault
         assert master._gain_operation_name is None
     run(go())
@@ -665,20 +743,17 @@ def test_load_gains_unknown_id_raises(hw, master):
     assert all(s.log == [] for s in hw.scalers)
 
 
-def test_load_gains_with_frame_is_schedule(hw, master):
-    async def go():
-        with pytest.raises(ValueError):
-            await master.load_gains('gnss0', bank=0, when=hw.clock.frame + 60 * SEC)  # live bank
-        assert await master.load_gains('gnss0', bank=None, when=hw.clock.frame + 60 * SEC) == 'gnss0'
-        await master._gain_watcher
-        assert master.gains_uid == 'gnss0'
-    run(go())
+def test_load_gains_refuses_a_frame(hw, master):
+    # Switching at a frame only goes through the schedule_gains_with_* methods
+    with pytest.raises(ValueError, match='schedule_gains_with_update_id'):
+        run(master.load_gains('gnss0', bank=None, when=hw.clock.frame + 60 * SEC))
+    assert all(s.log == [] for s in hw.scalers) and not master.gains_pending
 
 
 def test_master_blocks_operations_while_pending(hw, master):
     async def go():
-        await master.schedule_gains('gnss0', hw.clock.frame + 60 * SEC)
-        for coro in (master.load_gains('reference'), master.schedule_gains('gnss1', hw.clock.frame + 90 * SEC),
+        await master.schedule_gains_with_update_id('gnss0', hw.clock.frame + 60 * SEC)
+        for coro in (master.load_gains('reference'), master.schedule_gains_with_update_id('gnss1', hw.clock.frame + 90 * SEC),
                      master.set_gains_async([[('*',), (1.0, 2)]]), master.compute_gains()):
             with pytest.raises(RuntimeError, match='pending'):
                 await coro
@@ -694,14 +769,14 @@ def test_master_cancel(hw, master):
         with pytest.raises(RuntimeError):
             await master.cancel_gain_switch()
         await master.load_gains('reference')
-        await master.schedule_gains('gnss0', hw.clock.frame + 60 * SEC)
+        await master.schedule_gains_with_update_id('gnss0', hw.clock.frame + 60 * SEC)
         await master.cancel_gain_switch()
         assert master.gains_uid == 'reference' and master.gains_pending is None
         await master._gain_watcher
         hw.clock.advance(100 * SEC)
         assert banks(hw) == {0} and not master.gain_fault
         # Too late
-        await master.schedule_gains('gnss0', hw.clock.frame + 60 * SEC)
+        await master.schedule_gains_with_update_id('gnss0', hw.clock.frame + 60 * SEC)
         hw.clock.advance(57 * SEC)
         with pytest.raises(RuntimeError, match='too late'):
             await master.cancel_gain_switch()
@@ -713,7 +788,7 @@ def test_master_cancel(hw, master):
 def test_master_fault_is_latched(hw, master):
     async def go():
         await master.load_gains('reference')
-        await master.schedule_gains('gnss0', hw.clock.frame + 60 * SEC)
+        await master.schedule_gains_with_update_id('gnss0', hw.clock.frame + 60 * SEC)
         hw.scalers[2].__dict__['stuck'] = True
         await master._gain_watcher
         assert '(0, 1, 0)' in master.gain_fault['message'] and master.gains_uid is None
@@ -722,7 +797,7 @@ def test_master_fault_is_latched(hw, master):
         hw.scalers[2].__dict__['stuck'] = False
         hw.clock.advance(2 * M32)  # the channel must not switch later
         assert hw.scalers[2]._r['CURRENT_GAIN_BANK'] == 0
-        for coro in (master.load_gains('reference'), master.schedule_gains('gnss1', hw.clock.frame + 60 * SEC)):
+        for coro in (master.load_gains('reference'), master.schedule_gains_with_update_id('gnss1', hw.clock.frame + 60 * SEC)):
             with pytest.raises(RuntimeError, match='fault'):
                 await coro
         await master.clear_gain_fault()
@@ -732,7 +807,7 @@ def test_master_fault_is_latched(hw, master):
         await master.load_gains('reference', bank=0, when='now')
         hw.clock.advance(10)
         assert banks(hw) == {0} and master.gains_uid == 'reference'
-        await master.schedule_gains('gnss1', hw.clock.frame + 60 * SEC)
+        await master.schedule_gains_with_update_id('gnss1', hw.clock.frame + 60 * SEC)
         await master._gain_watcher
         assert master.gains_uid == 'gnss1' and banks(hw) == {1}
     run(go())
@@ -740,7 +815,7 @@ def test_master_fault_is_latched(hw, master):
 
 def test_master_sync_during_wait_is_a_fault(hw, master):
     async def go():
-        await master.schedule_gains('gnss0', hw.clock.frame + 60 * SEC)
+        await master.schedule_gains_with_update_id('gnss0', hw.clock.frame + 60 * SEC)
         hw.clock.sync()  # behind the back of fpga_master
         for s in hw.scalers:
             s.__dict__['stuck'] = True
@@ -761,7 +836,193 @@ def test_master_save_gains_saves_quantized(hw, master):
     run(go())
 
 
+# ------------------------------------------------------------------ scaling arrays and full gains
+
+
+def scale_with_gnss(factor=0.5):
+    scale = np.ones(NBINS)
+    scale[100:200] = factor
+    return scale
+
+
+def written_gains(hw, bank):
+    return {mb.get_id(ch.chan_number): ch.SCALER.get_gain_table(bank=bank) for mb in hw.array.ib
+            for ch in mb.get_channelizers()}
+
+
+def test_scaling_array_switch(hw, master):
+    async def go():
+        await master.load_gains('reference')
+        scale = scale_with_gnss(0.5)
+        frame = hw.clock.frame + 60 * SEC
+        info = await master.schedule_gains_with_scaling_array(scale.tolist(), frame, label='step 1')
+        expected = {cid: quantize_theoretical_gains(hw.gains * scale) for cid in hw.array.get_channel_ids()}
+        src = info['source']
+        assert src['kind'] == 'scaling_array' and src['label'] == 'step 1' and src['gains_read_back'] is True
+        assert src['reference_update_id'] == 'reference'
+        assert src['scaling_array_checksum'] == fm.scaling_array_checksum(scale)
+        assert src['gains_checksum'] == fm.gains_checksum({c: (g, 0) for c, g in expected.items()})
+        assert info['update_id'] is None and info['gains_rounded_to_zero'] == {}
+        st = await master.get_gain_switch_status()
+        assert st['pending']['source'] == src and st['reference']['update_id'] == 'reference'
+        json.dumps(st)
+        await master._gain_watcher
+        for cid, g in written_gains(hw, info['bank']).items():
+            np.testing.assert_array_equal(g, expected[cid])
+        st = await master.get_gain_switch_status()
+        assert st['active']['source'] == src and st['last_switch']['source'] == src and not st['fault']
+        # Factors are relative to the reference, not to the gains in use
+        info = await master.schedule_gains_with_scaling_array(scale, hw.clock.frame + 60 * SEC)
+        await master._gain_watcher
+        for g in written_gains(hw, info['bank']).values():
+            np.testing.assert_array_equal(g, expected[(0, 0, 0)])
+        assert info['source']['label'] is None
+    run(go())
+
+
+@pytest.mark.parametrize('scale,match', [
+    (np.ones(NBINS - 1), 'values'), (np.r_[-1, np.ones(NBINS - 1)], '>= 0'), (np.r_[np.nan, np.ones(NBINS - 1)], '>= 0'),
+    (np.r_[np.inf, np.ones(NBINS - 1)], '>= 0'), ('abc', 'numbers'), ([[1.0] * NBINS], 'values'),
+    # A zero gain in a channel limits the others to < 2**42 (the gains here go up to 4e9)
+    (np.r_[0, 1e8, np.ones(NBINS - 2)], 'cannot be represented')])
+def test_scaling_array_refused_writes_nothing(hw, master, scale, match):
+    with pytest.raises(ValueError, match=match):
+        run(master.schedule_gains_with_scaling_array(scale, hw.clock.frame + 60 * SEC))
+    assert all(s.log == [] for s in hw.scalers) and not master.gains_pending and master._gain_operation_name is None
+
+
+def test_scaling_array_zero_factors_and_tiny_gains(hw, master):
+    async def go():
+        scale = np.ones(NBINS)
+        scale[:10] = 0          # allowed: a gain of 0
+        scale[10:20] = 1e-10    # gains below 1: stored as 0, reported
+        scale[20:30] = 1e-4     # gains below 2**11: stored as whole numbers, allowed
+        info = await master.schedule_gains_with_scaling_array(scale, hw.clock.frame + 60 * SEC)
+        await master._gain_watcher
+        g = written_gains(hw, info['bank'])[(0, 0, 0)]
+        assert np.all(g[:20] == 0) and np.all(g[20:30] > 0)
+        assert info['gains_rounded_to_zero'] == {str(c): 10 for c in hw.array.get_channel_ids()}
+    run(go())
+
+
+def test_scaling_array_label_and_reference_checks(hw, master):
+    with pytest.raises(ValueError, match='label'):
+        run(master.schedule_gains_with_scaling_array(np.ones(NBINS), hw.clock.frame + 60 * SEC, label='x' * 201))
+    with pytest.raises(ValueError, match='label'):
+        run(master.schedule_gains_with_scaling_array(np.ones(NBINS), hw.clock.frame + 60 * SEC, label=5))
+    master.gains_reference = None
+    with pytest.raises(RuntimeError, match='no reference gains'):
+        run(master.schedule_gains_with_scaling_array(np.ones(NBINS), hw.clock.frame + 60 * SEC))
+    with pytest.raises(ValueError, match='not floating point'):
+        master.set_reference_gains('linear')
+        run(master.schedule_gains_with_scaling_array(np.ones(NBINS), hw.clock.frame + 60 * SEC))
+
+
+def test_min_lead_allows_a_switch_every_20_s(hw, master):
+    async def go():
+        for _ in range(3):
+            info = await master.schedule_gains_with_scaling_array(scale_with_gnss(0.5), hw.clock.frame + 15 * SEC)
+            await master._gain_watcher
+            assert not master.gain_fault and info['frame_before_arming'] < info['frame']
+        with pytest.raises(RuntimeError, match='between'):
+            await master.schedule_gains_with_scaling_array(np.ones(NBINS), hw.clock.frame + 5 * SEC)
+    run(go())
+
+
+def full_gains(hw, factor=0.5):
+    return [[list(cid), [(hw.gains * factor).tolist(), 0]] for cid in hw.array.get_channel_ids()]
+
+
+def test_full_gains_switch(hw, master):
+    async def go():
+        gains = full_gains(hw)
+        info = await master.schedule_gains_with_full_gains(gains, hw.clock.frame + 60 * SEC, label='full')
+        expected = quantize_theoretical_gains(hw.gains * 0.5)  # quantized by fpga_master
+        assert info['source']['kind'] == 'full_gains' and info['source']['label'] == 'full'
+        assert info['source']['gains_checksum'] == fm.gains_checksum(
+            {cid: (expected, 0) for cid in hw.array.get_channel_ids()})
+        await master._gain_watcher
+        for g in written_gains(hw, info['bank']).values():
+            np.testing.assert_array_equal(g, expected)
+    run(go())
+
+
+@pytest.mark.parametrize('edit,match', [
+    (lambda g: g[1:], 'Missing'),
+    (lambda g: g + [[[5, 5, 0], g[0][1]]], 'Unknown'),
+    (lambda g: g + [g[0]], 'more than once'),
+    (lambda g: [[['*', 0, 0], g[0][1]]] + g[1:], 'wildcards'),
+    (lambda g: [[[0, 0], g[0][1]]] + g[1:], 'wildcards'),
+    (lambda g: [[g[0][0], [g[0][1][0], 22]]] + g[1:], 'glog'),
+    (lambda g: [[g[0][0], [g[0][1][0][:-1], 0]]] + g[1:], 'gains, got shape'),
+    (lambda g: [[g[0][0], [[-1.0] * NBINS, 0]]] + g[1:], '>= 0'),
+    (lambda g: [[g[0][0], [[0.0, 1e13] + [1.0] * (NBINS - 2), 0]]] + g[1:], r'channel \(0, 0, 0\) cannot be represented'),
+    (lambda g: 'nope', 'list'),
+    (lambda g: [[g[0][0]]] + g[1:], r'\[target, \[glin, glog\]\]')])
+def test_full_gains_refused_writes_nothing(hw, master, edit, match):
+    with pytest.raises(ValueError, match=match):
+        run(master.schedule_gains_with_full_gains(edit(full_gains(hw)), hw.clock.frame + 60 * SEC))
+    assert all(s.log == [] for s in hw.scalers) and not master.gains_pending
+
+
+def test_set_gains_now_unsynchronized_shows_in_status(hw, master, monkeypatch):
+    async def no_write(gains):  # the fake array does not resolve wildcard targets
+        pass
+    monkeypatch.setattr(master, '_set_gains', no_write)
+
+    async def go():
+        await master.load_gains('reference')
+        assert master.gains_active['source']['kind'] == 'update_id'
+        await master.set_gains_async([[('*',), (1e9, 0)]])
+        active = (await master.get_gain_switch_status())['active']
+        assert active['update_id'] is None and active['source']['kind'] == 'set_gains_now_unsynchronized'
+        assert active['source']['targets'] == [['*']]
+    run(go())
+
+
+def test_checksums_are_stable():
+    g = {(0, 1, 2): (np.array([1.0, 2.0]), 0), (0, 0, 1): (np.array([3.0]), -1)}
+    assert fm.gains_checksum(g) == fm.gains_checksum(dict(reversed(list(g.items()))))
+    assert fm.gains_checksum(g) != fm.gains_checksum({**g, (0, 1, 2): (np.array([1.0, 2.5]), 0)})
+    assert fm.scaling_array_checksum([1, 2]) == fm.scaling_array_checksum(np.array([1.0, 2.0]))
+
+
 # ------------------------------------------------------------------ endpoints
+
+
+def test_new_gain_endpoints(hw, master):
+    from aiohttp.test_utils import TestClient, TestServer
+    import aiohttp.web
+
+    async def go():
+        srv = fm.FPGAMasterAsyncRESTServer.__new__(fm.FPGAMasterAsyncRESTServer)
+        srv.address, srv.port, srv.log, srv.fpga_master = '', 0, master.log, master
+        async with TestClient(TestServer(srv._create_app())) as c:
+            async def post(ep, **kw):
+                r = await c.post('/' + ep, json=kw)
+                return r.status, await r.json()
+            await master.load_gains('reference')
+            assert (await post('schedule-gains-with-scaling-array', scale=[1.0] * 3, frame=10**9))[0] == 400
+            status, info = await post('schedule-gains-with-scaling-array', scale=scale_with_gnss().tolist(),
+                                      frame=hw.clock.frame + 60 * SEC, label='a')
+            assert status == 200 and info['source']['label'] == 'a'
+            assert info['source']['scaling_array_checksum'] == fm.scaling_array_checksum(scale_with_gnss())
+            assert (await post('schedule-gains-with-scaling-array', scale=[1.0] * NBINS,
+                               frame=hw.clock.frame + 90 * SEC))[0] == 409  # one switch at a time
+            await master._gain_watcher
+            # A request larger than aiohttp's default 1 MiB limit
+            gains = full_gains(hw)
+            body = json.dumps(dict(gains=gains, frame=hw.clock.frame + 60 * SEC, label='x' * 10)).encode()
+            body = body[:-1] + b', "padding": "' + b' ' * (2 * 1024 * 1024) + b'"}'
+            r = await c.post('/schedule-gains-with-full-gains', data=body, headers={'Content-Type': 'application/json'})
+            assert r.status != 413
+        # The same body is refused by an application with aiohttp's default limit
+        default_app = aiohttp.web.Application()
+        default_app.add_routes(srv.get_endpoint_routes())
+        async with TestClient(TestServer(default_app)) as c:
+            r = await c.post('/schedule-gains-with-full-gains', data=body, headers={'Content-Type': 'application/json'})
+            assert r.status == 413
+    run(go())
 
 
 def test_endpoints(hw, master):
@@ -781,10 +1042,11 @@ def test_endpoints(hw, master):
             assert r.status == 200 and len((await r.json())['gains']) == 6
             assert (await post('load-gains', update_id='reference'))[0] == 200
             assert (await post('load-gains', update_id='nope'))[0] == 404
-            assert (await post('schedule-gains', update_id='nope', frame=10**9))[0] == 404
-            assert (await post('schedule-gains', update_id='gnss0'))[0] == 400
-            assert (await post('schedule-gains', update_id='gnss0', frame=5))[0] == 409
-            status, info = await post('schedule-gains', update_id='gnss0', frame=hw.clock.frame + 300 * SEC)
+            assert (await post('schedule-gains-with-update-id', update_id='nope', frame=10**9))[0] == 404
+            assert (await post('schedule-gains-with-update-id', update_id='gnss0'))[0] == 400
+            assert (await post('schedule-gains-with-update-id', update_id='gnss0', frame=5))[0] == 409
+            assert (await c.post('/schedule-gains', json=dict(update_id='gnss0', frame=10**9))).status == 404  # renamed
+            status, info = await post('schedule-gains-with-update-id', update_id='gnss0', frame=hw.clock.frame + 300 * SEC)
             assert status == 200 and info['update_id'] == 'gnss0' and info['bank'] == 1
             r = await (await c.get('/get-current-gain-filename')).json()
             assert (r['current_update_id'], r['pending_update_id']) == ('reference', 'gnss0')
@@ -795,7 +1057,8 @@ def test_endpoints(hw, master):
             assert (await post('clear-gain-fault', confirm=True))[0] == 409
             r = await c.get('/get-gain-switch-status')
             assert r.status == 200 and (await r.json())['consistent']
-            assert (await post('set-gains', gains=[]))[0] == 200
+            assert (await post('set-gains-now-unsynchronized', gains=[]))[0] == 200
+            assert (await c.post('/set-gains', json=dict(gains=[]))).status == 404  # renamed
             master.state = 'off'
             assert (await post('load-gains', update_id='reference'))[0] == 503
     run(go())
