@@ -78,7 +78,9 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
 - `read_raw_frames()` has no timeout: capture tests must gate on a live
   dataflow indicator first (see ct_common.require_ct_dataflow).
 - The corner-turn capture probe's design decisions and register map live in
-  chfpgalite's AGENTS.md.
+  chfpgalite's AGENTS.md. The firmware repo moved to GitHub in 2026-12
+  (`git@github.com:winterlandcosmology/chfpga.git`, branch `vb/hirax`); the
+  Bitbucket chfpgalite repo is stale.
 - Crate pre-deployment QC: `python f_engine_tests.py` from `qc/ICE_crate/`
   opens the xreport menu (it must be run from that folder — the menu resolves
   test paths relative to the config). Crate health there is measured by
@@ -170,6 +172,9 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   attaches every board to it (`MGK7BP16 012:0 MGK7MB 10.10.2.0:1:0 ...`),
   which skips that step. Do not drop the crate or the `:0` crate fields from
   it.
+- User rule (2026-12-08): every restart of the crate 012 docker containers
+  starts from a supply power cycle: compose `down`, `ps_power_off.py`, ≥ 5 s
+  off, `ps_power_on.py`, then compose `up -d` (fpga_master waits for the ARMs).
 - `deployment_scripts/ps_power_*.py` stay stdlib-only (system `python3`);
   the crate scripts (`crate_start_shuffle256.py`, `crate_watchdog.py`)
   re-exec themselves under the repo `.venv` via `crate_common.ensure_venv()`.
@@ -192,10 +197,16 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   512/chord16). The old CB1-only readback under-reported shuffle256 packets
   (326 vs the real 597 words) and broke both the capture FIFO ceiling and
   the receiver configuration. `four_bits`/`use_offset_binary`/`send_flags`
-  always come from CB1: the CB2/CB3 header-population registers
-  (FOUR_BITS, NUMBER_OF_OUTPUT_BINS_PER_FRAME, ...) are never programmed by
-  init_crossbars and read zero — the same is true of the inner packet
-  header's bins/channels fields at CB3.
+  always come from CB1. Each crossbar stage labels its own packet header,
+  and in shuffle256 the GPU gets CB3's. Its encoding bits (w1 bit 28 = 4-bit,
+  bit 29 = offset binary) are set on CB1/CB2/CB3 by `set_data_width` and
+  `chFPGA.set_offset_binary_encoding` (at board init from the scalers, then
+  from the config's `offset_binary_encoding`). Before 2026-12-07 CB2/CB3
+  were never written, so the GPU header said "8-bit, 2's complement". A
+  `set_offset_binary_encoding` call that would mix encodings across channels
+  is rejected (one header flag for all inputs). The CB2/CB3 header
+  bins/channels fields (NUMBER_OF_OUTPUT_BINS_PER_FRAME, ...) are still never
+  programmed and read zero.
 - `ShuffleCrossbar.get_lane_map` had a read-length bug (u2 element count →
   reads twice the bytes and decodes only every other one); fixed to the
   nibble-packed u1 readback matching `set_lane_map`. `get_reverse_lane_map`
@@ -383,4 +394,8 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   miss ~20 % of triggers on some boards: the frame trigger
   `manual_event_sample_trig` had no clock-domain synchroniser in `gpio.vhd`
   (chfpgalite 6e6c1a33 adds it). On 12-07+ builds a "Frame time capture
-  failed (8 attempts ...)" log is a real fault.
+  failed (8 attempts ...)" log is a real fault. On 12-04, crate 012 missed on
+  a fixed set of 11 slots per bring-up (handoff
+  `/storage/crate012/ai_reports/handoff_20261207_frame_time_misses/` on
+  frost). A miss on the first board no longer aborts the metrics pass: its
+  frame-time deltas are skipped, with an INFO line.
