@@ -1317,26 +1317,112 @@ class chFPGAArrayMethods(ArrayMethods):
         if isinstance(gain_timestamps, dict):
             gain_timestamps = self.group_gains_per_board_id(gain_timestamps)
 
-        # set the gains for each board
-        for board_id, g in gains.items():
+        # Write all the boards at once, each in its own worker thread, one channel at a time (see
+        # _run_on_boards_async). Each channel is written while holding the board's link lock, so its pages are
+        # not split by other users of the board.
+        async def write_board(board_id, g):
             gain_timestamp = gain_timestamps[board_id] if isinstance(gain_timestamps, dict) else gain_timestamps
             mb = self.fpga_array.get_iceboard_from_id(board_id)
             self.logger.debug(f'{self.fpga_array!r}: Setting digital gains for (crate,slot)={board_id} ({mb.get_formatted_id()})')
-            # Write one channel at a time so the event loop is not blocked for long, holding the lock of
-            # the command link so other tasks (e.g. metrics) do not interleave with the writes.
             if not isinstance(g, dict):  # same gain specification for the whole board
-                async with mb.mmi_lock():
-                    mb.set_gains(gain=g, bank=bank, when=None, gain_timestamp=gain_timestamp)
-                await asyncio.sleep(0)
-                continue
+                await self._run_locked_async(
+                    mb, mb.set_gains, gain=g, bank=bank, when=None, gain_timestamp=gain_timestamp)
+                return
             for ch, ch_gain in g.items():
                 ts = gain_timestamp[ch] if isinstance(gain_timestamp, dict) else gain_timestamp
-                async with mb.mmi_lock():
-                    mb.set_gains(gain=[(ch, ch_gain)], bank=bank, when=None, gain_timestamp=ts)
-                await asyncio.sleep(0)
+                await self._run_locked_async(
+                    mb, mb.set_gains, gain=[(ch, ch_gain)], bank=bank, when=None, gain_timestamp=ts)
+
+        await self._gather_boards_async(
+            {board_id: write_board(board_id, g) for board_id, g in gains.items()}, 'write the gains')
 
         if when is not None:
             await self.switch_gains_async(bank=bank, when=when)
+
+    #: Maximum number of boards accessed at the same time by the parallel gain write and read back. None: all.
+    MAX_PARALLEL_BOARDS = None
+
+    @staticmethod
+    def _call_with_link_lock(mb, fn, *args, **kwargs):
+        """Call blocking `fn` while holding the link lock of `mb`, so no other caller can split its accesses."""
+        with mb.link_lock():
+            return fn(*args, **kwargs)
+
+    async def _run_locked_async(self, mb, fn, *args, **kwargs):
+        """Run blocking `fn(*args, **kwargs)` for board `mb` in a worker thread, as one uninterrupted sequence.
+
+        The board's async lock (``mmi_lock``) orders it with other tasks that use that lock, and the link lock makes
+        the whole call atomic against every other user of the board, in any thread. Other boards are not affected.
+        """
+        async with mb.mmi_lock():
+            return await asyncio.to_thread(self._call_with_link_lock, mb, fn, *args, **kwargs)
+
+    async def _gather_boards_async(self, coroutines, what):
+        """Run one coroutine per board at the same time and wait for all of them.
+
+        Parameters:
+
+            coroutines (dict): ``{board_id: coroutine}``.
+
+            what (str): what the coroutines do, for the error message.
+
+        Returns:
+
+            dict: ``{board_id: result}``.
+
+        Raises:
+
+            RuntimeError: if any board failed, after every board has finished, naming each board that failed. The
+                other boards completed their work.
+        """
+        limit = asyncio.Semaphore(self.MAX_PARALLEL_BOARDS) if self.MAX_PARALLEL_BOARDS else None
+
+        async def run(coro):
+            if limit is None:
+                return await coro
+            async with limit:
+                return await coro
+
+        board_ids = list(coroutines)
+        outcomes = await asyncio.gather(*(run(coroutines[b]) for b in board_ids), return_exceptions=True)
+        errors = {b: e for b, e in zip(board_ids, outcomes) if isinstance(e, BaseException)}
+        if errors:
+            first = next(iter(errors.values()))
+            raise RuntimeError(
+                f'{self.fpga_array!r}: Could not {what} on {len(errors)} of {len(board_ids)} boards: '
+                + '; '.join(f'{b}: {e!r}' for b, e in errors.items())) from first
+        return dict(zip(board_ids, outcomes))
+
+    async def _for_each_channel_async(self, fn, what):
+        """Call blocking ``fn(mb, ch)`` for every channel of the array, all boards at the same time.
+
+        Each board runs its channels one after another in a worker thread, each call holding the board's locks
+        (see :meth:`_run_locked_async`), so other tasks get the board between two channels.
+
+        Returns:
+
+            dict: ``{chan_id: result}``.
+        """
+        async def board(mb):
+            return {mb.get_id(ch.chan_number): await self._run_locked_async(mb, fn, mb, ch)
+                    for ch in mb.get_channelizers()}
+
+        results = {}
+        for board_results in (await self._gather_boards_async({mb.get_id(): board(mb) for mb in self.ib}, what)).values():
+            results.update(board_results)
+        return results
+
+    async def read_gain_bank_async(self, bank):
+        """Read the gains of `bank` of every channel from the FPGAs (not from the software cache).
+
+        All boards are read at the same time.
+
+        Returns:
+
+            dict: ``{chan_id: gains}``, where ``gains`` is the table returned by ``SCALER.get_gain_table()``.
+        """
+        return await self._for_each_channel_async(
+            lambda mb, ch: ch.SCALER.get_gain_table(bank=bank, use_cache=False), f'read gain bank {bank}')
 
     def group_gains_per_board_id(self, channel_based_gains):
         """Convert a channel-id gain table into a board-id gain table.
@@ -1503,16 +1589,13 @@ class chFPGAArrayMethods(ArrayMethods):
         read_back_time = None
         if read_back:
             t0 = time.time()
-            for mb in self.ib:
-                for ch in mb.get_channelizers():
-                    cid = mb.get_id(ch.chan_number)
-                    async with mb.mmi_lock():
-                        actual = ch.SCALER.get_gain_table(bank=bank, use_cache=False)
-                    if not np.array_equal(actual, gains[cid][0]):
-                        raise RuntimeError(
-                            f'{self.fpga_array!r}: The gains read back from channel {cid} bank {bank} differ from those '
-                            f'that were written in {int(np.sum(np.asarray(actual) != gains[cid][0]))} bins. The switch was not armed.')
-                    await asyncio.sleep(0)
+            actual = await self.read_gain_bank_async(bank)
+            bad = {cid: int(np.sum(np.asarray(actual[cid]) != glin))
+                   for cid, (glin, _) in gains.items() if not np.array_equal(actual[cid], glin)}
+            if bad:
+                raise RuntimeError(
+                    f'{self.fpga_array!r}: The gains read back from bank {bank} differ from those that were written '
+                    f'(number of bins per channel: {bad}). The switch was not armed.')
             read_back_time = time.time() - t0
 
         # Make sure there is still time to arm all the boards
