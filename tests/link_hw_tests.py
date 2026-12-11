@@ -2,12 +2,13 @@
 """Hardware tests of the thread-safe board links and of the parallel gain write and read back.
 
 The boards must be powered (the PSU is controlled by hand) and not in use by fpga_master or a notebook. The array is
-programmed and opened with FPGAArray, using the `fpga.fpga_array_params` of a fpga_master config file (by default the
-f-engine-tools dynamic gains test config: crate 013, shuffle8). Every check raises if something is wrong.
+programmed and opened with FPGAArray, with the settings given on the command line: `--hwm` is required, the others
+default to a shuffle8 crate with a local sync. Every check raises if something is wrong.
 
-    python tests/link_hw_tests.py                      # all the checks
-    python tests/link_hw_tests.py --checks reads       # only some of them
-    python tests/link_hw_tests.py --prog 0             # boards already programmed: do not reprogram them
+    HWM='crs 158:1 160:2 155:3 161:4 147:5 238:6 260:7 269:8 272:9 275:10 258:11 227:12 232:13 241:14 229:15 213:16'
+    python tests/link_hw_tests.py --hwm "$HWM"                      # all the checks (crate 013)
+    python tests/link_hw_tests.py --hwm "$HWM" --checks reads       # only some of them
+    python tests/link_hw_tests.py --hwm "$HWM" --prog 0             # boards already programmed: do not reprogram them
 
 Checks:
 
@@ -33,7 +34,6 @@ import argparse
 import asyncio
 import contextlib
 import logging
-import os
 import random
 import threading
 import time
@@ -42,9 +42,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from pychfpga.fpga_firmware.chfpga.f_engine.scaler import quantize_theoretical_gains
-
-DEFAULT_CONFIG = os.path.expanduser(
-    '~/f-engine-tools/tests/dynamic_gains_system_test/dynamic_gains_test_config.yaml:dynamic_gains')
 
 CORE_COOKIE = 0xBEEFFACE
 APPLICATION_COOKIE = 0x42
@@ -398,15 +395,11 @@ async def check_gains(ca, expected, rounds):
 # Main
 # ----------------------------------------------------------------------------------------------------------------
 
-def array_params(config, hwm=None, prog=None):
-    from wtl.config import load_yaml_config
-    params = dict(load_yaml_config(config)['fpga']['fpga_array_params'])
-    if hwm:
-        params['hwm'] = hwm
-        params['ignore_missing_boards'] = False
-    if prog is not None:
-        params['prog'] = prog
-    return params
+def array_params(a):
+    """FPGAArray's arguments, from the command line options."""
+    return dict(hwm=a.hwm, mode=a.mode, prog=a.prog, sync_method=a.sync_method, sync_source=a.sync_source,
+                frames_per_packet=a.frames_per_packet, max_sync_time_difference=a.max_sync_time_difference,
+                fpga_ip_addr_fn=a.fpga_ip_addr_fn, ignore_missing_boards=False)
 
 
 async def main():
@@ -414,17 +407,23 @@ async def main():
     checks = ('known', 'reads', 'writes', 'gains')
     p.add_argument('--checks', nargs='+', choices=checks, default=list(checks),
                    help='checks to run (known always runs: the others need its values)')
-    p.add_argument('--config', default=DEFAULT_CONFIG, help='fpga_master config, as file.yaml:section')
-    p.add_argument('--hwm', help='use this hwm instead of the one in the config')
-    p.add_argument('--prog', type=int, choices=(0, 1, 2),
-                   help='0: do not program, 1: program if needed, 2: always program (default: from the config)')
+    p.add_argument('--hwm', required=True, help="hardware map, e.g. 'crs 158:1 160:2 ...' (see above)")
+    p.add_argument('--mode', default='shuffle8', help='FPGAArray mode')
+    p.add_argument('--prog', type=int, choices=(0, 1, 2), default=2,
+                   help='0: do not program, 1: program if needed, 2: always program')
+    p.add_argument('--sync-method', default='local', help='FPGAArray sync_method')
+    p.add_argument('--sync-source', default='bp_time', help='FPGAArray sync_source')
+    p.add_argument('--frames-per-packet', type=int, default=1)
+    p.add_argument('--max-sync-time-difference', type=float, default=200)
+    p.add_argument('--fpga-ip-addr-fn', default='(a,b,c+1,d)',
+                   help="FPGA IP address from the board's: one of FPGAArray.FPGA_IP_ADDR_FN_TABLE")
     p.add_argument('--seconds', type=float, default=60, help='duration of the reads check')
     p.add_argument('--threads-per-board', type=int, default=4, help='worker threads per board in the reads check')
     p.add_argument('--rounds', type=int, default=5, help='rounds of the gains check')
     a = p.parse_args()
 
     from pychfpga.fpga_array import FPGAArray
-    params = array_params(a.config, a.hwm, a.prog)
+    params = array_params(a)
     print(f'Opening the array: {params}')
     errors = LinkErrorLog()
     for name in ('', 'pychfpga'):
