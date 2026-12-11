@@ -299,7 +299,12 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   - Header word 2 = frame counter [47:32].
   - 10G words are sent LSB first.
   - Funcgen buffer mode forces the ADC-overflow flag to 0.
-  - Scaler bypass applies no offset binary.
+  - Scaler bypass applies no offset binary. Offset binary exists only in the
+    scaler output stage: capture types 0 (unbypassed) and 3 carry it; raw,
+    post-gain, dual- and full-resolution (`fft_full`) captures are always two's
+    complement. `get_receiver_config` follows this since 2026-12-08; before,
+    with offset binary on, the fft_full gain capture decoded as -2^31 and every
+    crate gain came out as 48 (`tests/test_receiver_config_offset_encoding.py`).
   - Board init resets FUNCGEN and SCALER but **not** `FFT.BYPASS`. After any
     FFT-bypass test (the algorithm/flags stages or the lane-ID payload), only
     a `prog=2` bring-up restores sky data.

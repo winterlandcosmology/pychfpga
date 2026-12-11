@@ -2417,7 +2417,12 @@ class chFPGA(chFPGA_UDP, FPGAFirmware):
                 "Selected channels have different scaler offset-binary encoding settings. "
                 "Use separate receivers."
             )
-        fft_offset_encoding = offset_encodings[0] if offset_encodings else True
+        # The scaler applies offset binary only in its output stage: capture type 3 taps it
+        # directly, type 0 unless the scaler is bypassed. Raw, post-gain, dual- and
+        # full-resolution captures are always two's complement.
+        fft_offset_encoding = (offset_encodings[0] if offset_encodings else True) and (
+            cap_data_type == 3
+            or (cap_data_type == 0 and not self.config.chan[target_channels[0]].scaler_bypass))
 
         fft_bypass = [
             bool(self.config.chan[ch].get("fft_bypass", False))
