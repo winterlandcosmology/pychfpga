@@ -126,7 +126,11 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
   TM-4 cannot be set by hand, only by GPS: from 2026-11-16 it ran without an
   antenna at 2035-06-25 (+271424896 s), so the IRIG-B time and the correlator
   files' `irigb_time` were off by that much (correct from `ctime`). The
-  IRIG-B decoder reads the TM-4 correctly; connect the antenna.
+  IRIG-B decoder reads the TM-4 correctly; connect the antenna. While the TM-4 lacks Time
+  Valid, set `fpga.sync_params.frame0_time_from_host: True`: frame 0 (raw_acq `irigb_time`,
+  `/get-frame0-time` for kotekan) is then reported in host NTP time (offset from one IRIG-B
+  capture, ~1 ms); the sync trigger and timing metrics stay in IRIG-B time. Remove it once GPS
+  is back, and restart the crate: the TM-4 time jumps when it locks.
 - Site crate: MGK7BP16 SN012, ARMs at fixed addresses (slot N at
   10.10.2.(N-1)), bench supply at 10.10.5.1. The correlator host
   (hirax-corr-00) reaches 10.10.2.x through a router, so mDNS never sees the

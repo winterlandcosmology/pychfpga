@@ -78,7 +78,8 @@ class chFPGAArrayMethods(ArrayMethods):
     """Array-wide methods for chFPGA firmware arrays."""
 
 
-    def sync(self, delay=2 - 0.006556800, check=True, align_to_seconds=True, max_trials=3, max_sync_time_difference=None):
+    def sync(self, delay=2 - 0.006556800, check=True, align_to_seconds=True, max_trials=3, max_sync_time_difference=None,
+             frame0_time_from_host=False):
         """Generate a SYNC event across the whole array.
 
         Parameters:
@@ -97,6 +98,13 @@ class chFPGAArrayMethods(ArrayMethods):
 
         align_to_seconds (bool): if True, the trigger time **before** the
             ``delay`` is applied is rounded to the closest integer second.
+
+        frame0_time_from_host (bool): if True, the reported frame 0 time
+            (``FPGAArray.sync_timestamp``) is moved from IRIG-B time to host
+            time, using the offset between the host clock and one IRIG-B
+            capture (about 1 ms precision). Use it while the IRIG-B source has
+            no valid GPS time. The sync trigger and ``sync_timestamps`` stay in
+            IRIG-B time.
         """
 
         # Don't try to check the SYNC status if we don't have a SYNC engine (REFCLK) in the firmware of all boards
@@ -188,7 +196,22 @@ class chFPGAArrayMethods(ArrayMethods):
 
                 if self.sync_method in self.IRIGB_SYNC_METHODS:
                     self.sync_timestamps = ts = self.ib.get_irigb_time_sync(trig=False, format='raw')
-                    self.fpga_array.sync_timestamp = ts[0]
+                    frame0 = ts[0]
+                    if frame0_time_from_host:
+                        # Report frame 0 in host time: offset from one fresh IRIG-B capture,
+                        # whose system_time_before is read right after the capture.
+                        now = self.ib[0].get_irigb_time_sync(format='raw')
+                        offset_ns = round(now.system_time_before * 1e9) - now.nano
+                        frame0 = type(ts[0])(ts[0].nano + offset_ns)
+                        frame0.time = frame0.nano / 1e9
+                        frame0.time_struct = (list(time.gmtime(frame0.nano // 10**9)[:6])
+                                              + [frame0.nano % 10**9 / 1000.0])
+                        frame0.datetime = (datetime.datetime(1970, 1, 1)
+                                           + datetime.timedelta(microseconds=frame0.nano // 1000))
+                        self.logger.warning(f'{self!r}: Frame 0 time is reported in host time: '
+                                            f'IRIG-B {ts[0].isoformat()} -> host {frame0.isoformat()} '
+                                            f'(offset {offset_ns / 1e9:+.6f} s)')
+                    self.fpga_array.sync_timestamp = frame0
 
                     delta_ts = max(ts.nano) - min(ts.nano)
                     irigb_times = '\n'.join(

@@ -6,13 +6,16 @@ fpga_master reads ``FPGAArray.sync_timestamp`` for raw_acq's ``frame0_irigb_time
 init: raw_acq got ``irigb_time=0`` and both endpoints returned ``{}``.
 """
 import datetime
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from pychfpga.fpga_firmware.chfpga.chfpga_array_methods import chFPGAArrayMethods
 
-FRAME0_NANO = 1_796_000_000_000_000_000
+FRAME0_NANO = 2_064_457_462_000_000_000          # IRIG-B frame 0 (2035, TM-4 without GPS)
+CAPTURE_NANO = FRAME0_NANO + 30_000_000_000      # a later IRIG-B capture
+HOST_OFFSET_NS = -267_541_107_058_500_096         # host - IRIG-B, as measured on 2026-12-10
 
 
 class _Stamp:
@@ -33,7 +36,11 @@ class _Board:
     def __repr__(self):
         return 'FakeBoard'
 
-    def get_irigb_time_sync(self):
+    def get_irigb_time_sync(self, format='datetime'):
+        if format == 'raw':  # a fresh capture, IRIG-B ahead of the host clock by -HOST_OFFSET_NS
+            stamp = _Stamp(CAPTURE_NANO)
+            stamp.system_time_before = (CAPTURE_NANO + HOST_OFFSET_NS) / 1e9
+            return stamp
         return datetime.datetime(2026, 12, 7, 16, 31, 40, 500000)
 
     def reset_scaler_overflow_flags(self):
@@ -86,3 +93,23 @@ def test_local_sync_has_no_frame0_time():
     array.sync_timestamp = 'from an earlier sync'
     methods.sync(check=False)
     assert array.sync_timestamp is None
+
+
+def test_frame0_time_from_host_reports_host_time_and_keeps_irigb_stamps():
+    array, methods = _methods(_Boards(3))
+    methods.sync(delay=0, check=False, frame0_time_from_host=True)
+    frame0 = array.sync_timestamp
+    # host time has float (~240 ns) resolution at this epoch
+    assert abs(frame0.nano - (FRAME0_NANO + HOST_OFFSET_NS)) < 1000
+    assert frame0.time == frame0.nano / 1e9
+    assert frame0.time_struct[:6] == list(time.gmtime(frame0.nano // 10**9)[:6])
+    assert frame0.time_struct[6] == frame0.nano % 10**9 / 1000.0
+    assert frame0.datetime.year == 2026
+    # the sync stamps used for triggering and the timing metrics stay in IRIG-B time
+    assert methods.sync_timestamps.nano == [FRAME0_NANO] * 3
+
+
+def test_frame0_time_defaults_to_irigb():
+    array, methods = _methods(_Boards(3))
+    methods.sync(delay=0, check=False, frame0_time_from_host=False)
+    assert array.sync_timestamp.nano == FRAME0_NANO
