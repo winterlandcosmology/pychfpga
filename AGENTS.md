@@ -332,17 +332,25 @@ three-way `if CAPTURE_TYPE == 'PROBER' ... elif 'UCAP' ... else raise` idiom.
 
 ## ICE corr16 correlator (UCORR)
 
-- Default corr16 bitstream is `chfpga_ice_corr16_2026_12_04.bit` (since
-  2026-12-05): the 2026-11-20 build (saturation flags, below) plus the ARP
-  fix (control-link outages, below). It superseded
-  `chfpga_ice_corr16_2026_11_20.bit`, which superseded
-  `chfpga_ice_corr16_2026_11_18.bit` (readout fix, no flags); both were
+- Default corr16 bitstream is `chfpga_ice_corr16_2026_12_07.bit` (since
+  2026-12-08): the 12-04 build plus the four chfpgalite fixes of the 12-07
+  corner-turn build (no 11-byte prober strays, prober bursts start on a
+  frame's first word, synchronized frame-time trigger, SKIP_CTR). Verified
+  on SN0516 on 2026-12-08: single-board suite and correlator values and
+  saturation flags identical to the 11-20 build, end-to-end HDF5 exact
+  after the first (gain-settling) row. Every board sync leaves 2-3
+  malformed packets ~45 ms later (49-51 B, 689 B and sometimes ~1.1 kB;
+  also on 12-04): raw_acq drops them on length. The 12-07 build
+  superseded `chfpga_ice_corr16_2026_12_04.bit` (the 11-20 build plus the
+  ARP fix; see saturation flags and control-link outages below), which
+  superseded `chfpga_ice_corr16_2026_11_20.bit`, which superseded
+  `chfpga_ice_corr16_2026_11_18.bit` (readout fix, no flags); all three were
   removed from the repo. Earlier corr16 builds (`chfpga_ice_corr16_pbg_jun16.bit` and
   before) have a UCMAC44_ARRAY readout fault: every bin except the readout
   bin holds only what accumulated between the bank switch and its readout
   (a ramp across the band, ~10% of the true power, independent of the
   integration period). Do not use them for data.
-- Verified on SN0516 with the new build: identical 4-bit input on all inputs
+- Verified on SN0516 with the 11-18 readout-fix build: identical 4-bit input on all inputs
   gives exactly `N * |x|^2` per bin per firmware integration (1022/1024 bins;
   30660/30660 values through fpga_master + raw_acq + HDF5).
 - Bin 0 of each core (bins 0 and 512) is the `READOUT_BIN` whose slot is
