@@ -20,6 +20,7 @@ import pickle
 import datetime
 import asyncio
 import contextlib
+import hashlib
 
 # PyPI packages
 import psutil
@@ -44,7 +45,7 @@ except ImportError:
 from pychfpga import fpga_array
 from pychfpga import calculate_gains # Gain computation engine
 from pychfpga import digital_gain  # Load/save gains from disk
-from pychfpga.fpga_firmware.chfpga.f_engine.scaler import GainSwitchError, SCALER
+from pychfpga.fpga_firmware.chfpga.f_engine.scaler import GainSwitchError, SCALER, quantize_theoretical_gains
 from pychfpga import __version__
 # from ps import PowerSupplyAsyncRESTClient
 from pychfpga.raw_acq import RawAcqAsyncRESTClient
@@ -154,6 +155,26 @@ def reap_cached_sockets():
         del __main__.__opened_sockets__
 
 
+def scaling_array_checksum(scale):
+    """SHA-256 (hex) of a scaling array: its values as little-endian float64, in bin order."""
+    return hashlib.sha256(np.ascontiguousarray(scale, dtype='<f8').tobytes()).hexdigest()
+
+
+def gains_checksum(gains):
+    """SHA-256 (hex) of a set of gains ``{(crate, slot, channel): (glin, glog)}``.
+
+    The channels are taken in sorted order. For each one, the text ``"crate,slot,channel;"`` (UTF-8) is followed by
+    its gains as little-endian float64 in bin order. ``glog`` is not included. A client can compute the same value to
+    check which gains were armed (see ``get-gain-switch-status``).
+    """
+    h = hashlib.sha256()
+    for cid in sorted(gains, key=lambda c: tuple(str(x) for x in c)):
+        glin = gains[cid][0]
+        h.update(','.join(str(x) for x in cid).encode() + b';')
+        h.update(np.ascontiguousarray(glin, dtype='<f8').tobytes())
+    return h.hexdigest()
+
+
 class FPGAMaster(object):
     """ Object that provide methods to initialize, control, monitor and shutdown a CHIME telescope
     array (or subarray)
@@ -230,8 +251,12 @@ class FPGAMaster(object):
 
     # Default limits for the time between a request to switch gains and the switch, in seconds. Can
     # be set in the config as fpga.gain_switch_min_lead and fpga.gain_switch_max_lead.
-    GAIN_SWITCH_MIN_LEAD_S = 30.0
+    # The minimum allows a switch every 20 s (the X-Engine integration period): writing, reading back and arming
+    # all the boards must fit in it.
+    GAIN_SWITCH_MIN_LEAD_S = 10.0
     GAIN_SWITCH_MAX_LEAD_S = 3600.0
+    # Maximum length of the label a client can attach to a scheduled switch
+    GAIN_LABEL_MAX_LENGTH = 200
     # A pending switch cannot be cancelled when it is closer than this, in seconds
     GAIN_SWITCH_CANCEL_MARGIN_S = 5.0
     # The result of a switch is checked this long after it, in seconds. This is much longer than the
@@ -239,12 +264,18 @@ class FPGAMaster(object):
     GAIN_SWITCH_CHECK_DELAY_S = 0.5
 
     def _reset_gain_state(self):
-        self.gains_active = None  # dict(update_id, filename) of the gains in use, None if unknown
-        self.gains_pending = None  # dict(update_id, filename, bank, frame) of the armed switch
+        # The gains in use, the armed switch and the last switch are described by dicts with the keys `update_id`
+        # and `filename` (None unless the gains are an archived set) and `source` (see `_gain_source`).
+        self.gains_active = None  # gains in use, None if unknown
+        self.gains_pending = None  # armed switch: also `bank` and `frame`
         self.gain_fault = None  # dict describing the fault that blocks gain operations
         self.last_gain_switch = None  # dict describing the last completed switch
         self._gain_operation_name = None  # gain operation in progress
         self._gain_watcher = None  # task that checks the result of the armed switch
+        # Archived set that scaling arrays multiply: dict(update_id, filename), set when the initial gains are
+        # loaded at startup. None if there is none.
+        self.gains_reference = getattr(self, 'gains_reference', None)
+        self._reference_gains_cache = getattr(self, '_reference_gains_cache', None)
 
     @property
     def gains_filename(self):
@@ -525,7 +556,9 @@ class FPGAMaster(object):
 
     async def set_gains_async(self, gains=None):
         """
-        Sets the scaler gains for the target channels and gains values specified in `gains`.
+        Sets the scaler gains for the target channels and gains values specified in `gains`, immediately: bank 0
+        is written and made active on each board in turn, not synchronized across boards. For expert use; to change
+        the gains of the whole array at a given frame, use the `schedule_gains_with_*()` methods.
 
 
         Parameters:
@@ -544,9 +577,14 @@ class FPGAMaster(object):
         if not gains:
             return
 
-        with self.gain_operation('set gains'):
-            self.gains_active = None  # no longer an archived set of gains
+        with self.gain_operation('set gains now (unsynchronized)'):
+            self.gains_active = None  # in case of failure
             await self._set_gains(gains)
+            # Not an archived set, and possibly only some channels: say so in the status
+            self.gains_active = dict(update_id=None, filename=None, source=self._gain_source(
+                'set_gains_now_unsynchronized', None,
+                targets=[list(t) if isinstance(t, (list, tuple)) else t for t, _ in
+                         (gains.items() if isinstance(gains, dict) else gains)]))
 
     async def _set_gains(self, gains):
         # Convert to a list of tuples if a dict
@@ -1024,7 +1062,9 @@ class FPGAMaster(object):
             f'file {self.gain_hdf5.archive_files[-1]}.')
         if bank == await self.fpgas.get_common_gain_bank_async():
             uid = self.gain_hdf5.last_update_id
-            self.gains_active = dict(update_id=uid, filename=self.gain_hdf5.get_filename(uid))
+            filename = self.gain_hdf5.get_filename(uid)
+            self.gains_active = dict(update_id=uid, filename=filename, source=self._gain_source(
+                'update_id', None, update_id=uid, filename=filename))
 
 
     async def serial_compute_gains(self, **params):
@@ -1569,6 +1609,8 @@ class FPGAMaster(object):
                               f'the most recent gain archive file: {initial_update_id} '
                               f'({self.gain_hdf5.get_filename(initial_update_id)})')
             await self.load_gains(update_id=initial_update_id, bank=0, when='now')
+            # The reference that schedule_gains_with_scaling_array() multiplies
+            self.set_reference_gains(initial_update_id)
 
         # Compute new gains if requested
         if self.config.fpga.compute_gains.enable:
@@ -1825,11 +1867,10 @@ class FPGAMaster(object):
                 Defaults to the last update_id.
             bank : 0, 1 or None
                 Bank where the gains will be loaded. None selects the bank that is not in use.
-            when : 'now', None or int
+            when : 'now' or None
                 If `when` is 'now', the target gains are made active immediately.
                 If `when` is None, the gains are written in the specified bank but the bank switching is not activated.
-                If `when` is a positive integer, it is the number of the first frame that uses the
-                gains. This is the same as `schedule_gains()`.
+                To switch at a given frame, use one of the `schedule_gains_with_*()` methods.
 
         Returns:
             str: unique identifier of the gains that were loaded
@@ -1840,10 +1881,8 @@ class FPGAMaster(object):
             RuntimeError: the gains cannot be changed now
         """
         if when is not None and when != 'now':
-            if isinstance(when, bool) or not isinstance(when, int) or when < 1:
-                raise ValueError(f"when must be 'now', None or a positive frame number, got {when!r}")
-            info = await self.schedule_gains(update_id, when, bank=bank)
-            return info['update_id']
+            raise ValueError(f"when must be 'now' or None, got {when!r}. To switch at a frame, use "
+                             f"schedule_gains_with_update_id() (endpoint schedule-gains-with-update-id).")
 
         if bank is not None and bank not in (0, 1):
             raise ValueError(f'bank must be 0, 1 or None, got {bank!r}')
@@ -1873,7 +1912,10 @@ class FPGAMaster(object):
                 gain_timestamps=gain_timestamps)
 
             if when == 'now' or bank == in_use:
-                self.gains_active = dict(update_id=uid, filename=self.gain_hdf5.get_filename(uid))
+                filename = self.gain_hdf5.get_filename(uid)
+                self.gains_active = dict(
+                    update_id=uid, filename=filename, source=self._gain_source('update_id', gains, update_id=uid,
+                                                                               filename=filename))
 
             # Return the unique identifier of the gains that were loaded
             return uid
@@ -1923,22 +1965,143 @@ class FPGAMaster(object):
                            for key, val in gain_timestamps.items() if key in key_to_chan_id_map}
         return uid, gains, gain_timestamps
 
-    async def schedule_gains(self, update_id, frame, read_back=True, bank=None):
-        """Switch all the channels to archived gains at the specified frame.
+    #####################################
+    # Scheduling a gain switch
+    #####################################
+
+    def set_reference_gains(self, update_id):
+        """Make the archived set `update_id` the reference that scaling arrays multiply.
+
+        Called at startup with the initial gains. The set must contain floating point gains for every channel.
+        """
+        uid = self.gain_hdf5.resolve_update_id(update_id)
+        self.gains_reference = dict(update_id=uid, filename=self.gain_hdf5.get_filename(uid))
+        self._reference_gains_cache = None
+        self.log.info(f'{self!r}: Reference gains for scaling arrays: {uid} ({self.gains_reference["filename"]})')
+
+    def _get_reference_gains(self):
+        """Return the reference gains ``{chan_id: glin}``, read from the archive once and kept in memory."""
+        if not self.gains_reference:
+            raise RuntimeError('There are no reference gains: fpga_master loads them at startup from the archive '
+                               '(fpga.load_initial_gains)')
+        uid = self.gains_reference['update_id']
+        if self._reference_gains_cache is None or self._reference_gains_cache[0] != uid:
+            _, gains, _ = self._read_archived_gains(uid, exact=True)
+            if not self.gain_hdf5.is_float_set(uid):
+                raise ValueError(f'The reference gains {uid} are not floating point gains')
+            missing = set(self.fpgas.get_channel_ids()) - set(gains)
+            if missing:
+                raise ValueError(f'The reference gains {uid} have no gains for channels {sorted(missing, key=str)}')
+            self._reference_gains_cache = (uid, {cid: np.asarray(glin, dtype=float) for cid, (glin, _) in gains.items()})
+        return self._reference_gains_cache[1]
+
+    def _number_of_bins(self):
+        return int(self.fpgas.ib[0].get_channelizers()[0].SCALER.fpga.NUMBER_OF_FREQUENCY_BINS)
+
+    def _check_label(self, label):
+        if label is None:
+            return None
+        if not isinstance(label, str) or len(label) > self.GAIN_LABEL_MAX_LENGTH:
+            raise ValueError(f'label must be a string of at most {self.GAIN_LABEL_MAX_LENGTH} characters, or null')
+        return label
+
+    @staticmethod
+    def _gain_source(kind, gains, **info):
+        """Describe where a set of gains came from, for the status (``active``, ``pending``, ``last_switch``).
+
+        Parameters:
+            kind (str): ``update_id``, ``scaling_array``, ``full_gains`` or ``set_gains_now_unsynchronized``.
+            gains (dict or None): the gains as written, ``{chan_id: (glin, glog)}``. Their checksum is
+                ``gains_checksum`` (see :func:`gains_checksum`).
+            **info: other fields, e.g. ``update_id``, ``scaling_array_checksum``, ``label``.
+        """
+        return dict(kind=kind, gains_checksum=gains_checksum(gains) if gains is not None else None, **info)
+
+    @staticmethod
+    def _quantize_channels(gains):
+        """Quantize ``{chan_id: glin}``. Raises ValueError naming the channel whose gains can't be represented."""
+        out = {}
+        for cid, glin in gains.items():
+            try:
+                out[cid] = quantize_theoretical_gains(glin)
+            except ValueError as e:
+                glin = np.asarray(glin, dtype=float)
+                pos = glin[glin > 0]
+                span = (f' Its gains range from {pos.min():.4g} (bin {int(np.flatnonzero(glin == pos.min())[0])}) to '
+                        f'{pos.max():.4g} (bin {int(np.flatnonzero(glin == pos.max())[0])}).') if pos.size else ''
+                raise ValueError(f'The gains of channel {cid} cannot be represented: {e}.{span}') from e
+        return out
+
+    async def _schedule_quantized_gains(self, gains, frame, read_back, source, gain_timestamps=None):
+        """Write quantized gains for every channel in the bank that is not in use, and arm the switch at `frame`.
+
+        Shared by the `schedule_gains_with_*()` methods, which must hold `gain_operation()`.
+
+        Parameters:
+            gains (dict): ``{chan_id: (glin, glog)}`` for every channel, quantized, with glog 0 or -1.
+            frame (int): full (48-bit) number of the first frame that uses the gains.
+            read_back (bool): verify the gains in the FPGAs before arming the switch.
+            source (dict): from `_gain_source()`. `gains_read_back` is added.
+            gain_timestamps: see `chFPGAArrayMethods.schedule_gains_async()`.
+
+        Returns:
+            dict: ``update_id``, ``filename``, ``source``, ``bank``, ``frame``, ``frame_at_start``,
+                ``frame_before_arming``, ``write_time``, ``read_back_time``
+        """
+        if isinstance(frame, bool) or not isinstance(frame, int) or frame < 1:
+            raise ValueError(f'frame must be a positive integer, got {frame!r}')
+        if not isinstance(read_back, bool):
+            raise ValueError(f'read_back must be a boolean, got {read_back!r}')
+        source = dict(source, gains_read_back=read_back)
+
+        rate = self.fpgas.ib[0].FRAME_RATE
+        min_lead = self.config.fpga.get('gain_switch_min_lead', self.GAIN_SWITCH_MIN_LEAD_S)
+        max_lead = self.config.fpga.get('gain_switch_max_lead', self.GAIN_SWITCH_MAX_LEAD_S)
+        try:
+            info = await self.fpgas.schedule_gains_async(
+                gains, frame, gain_timestamps=gain_timestamps,
+                min_lead_frames=int(min_lead * rate), max_lead_frames=int(max_lead * rate),
+                read_back=read_back)
+        except GainSwitchError as e:
+            await self._latch_gain_fault(f'Failed to arm the switch to {self._describe_source(source)} at frame {frame}: {e}')
+            raise
+
+        update_id, filename = source.get('update_id'), source.get('filename')
+        self.gains_pending = dict(update_id=update_id, filename=filename, source=source, bank=info['bank'], frame=frame)
+        self._gain_watcher = asyncio.create_task(self._watch_gain_switch(self.gains_pending))
+        self.log.info(f'{self!r}: Digital gains {self._describe_source(source)} will be used from frame {frame} '
+                      f'(bank {info["bank"]})')
+        return dict(update_id=update_id, filename=filename, source=source, **info)
+
+    @staticmethod
+    def _describe_source(source):
+        """Short text naming a set of gains, for messages."""
+        if not source:
+            return 'unknown gains'
+        if source.get('kind') == 'update_id':
+            return str(source.get('update_id'))
+        label = f' "{source["label"]}"' if source.get('label') else ''
+        checksum = (source.get('scaling_array_checksum') or source.get('gains_checksum') or '')[:12]
+        return f'{source.get("kind")}{label} ({checksum})'
+
+    async def schedule_gains_with_update_id(self, update_id, frame, read_back=True):
+        """Switch all the channels to a set of gains from the archive at the specified frame.
 
         The gains are written in the bank that is not in use, and all the SCALERs are armed to switch
         to it at the same frame. Returns as soon as the switch is armed. Its result is checked in the
         background: see `get_gain_switch_status()`.
 
+        The set must be in the archive that fpga_master indexed when it started: new archive files are only found at
+        startup, so this assumes the same gain file is kept. It does not change the reference that scaling arrays
+        multiply.
+
         Parameters:
             update_id (str): unique identifier of the gains. Must be explicit.
             frame (int): full (48-bit) number of the first frame that uses the gains
             read_back (bool): if True, verify the gains in the FPGAs before arming the switch
-            bank (int or None): if specified, raise unless this is the bank that is not in use
 
         Returns:
-            dict: ``update_id``, ``filename``, ``bank``, ``frame``, ``frame_at_start``,
-                ``frame_before_arming``, ``write_time``, ``read_back_time``
+            dict: see `_schedule_quantized_gains()`
 
         Raises:
             KeyError: there is no such update
@@ -1948,38 +2111,124 @@ class FPGAMaster(object):
         """
         if not isinstance(update_id, str):
             raise ValueError(f'update_id must be a string, got {update_id!r}')
-        if isinstance(frame, bool) or not isinstance(frame, int) or frame < 1:
-            raise ValueError(f'frame must be a positive integer, got {frame!r}')
-        if not isinstance(read_back, bool):
-            raise ValueError(f'read_back must be a boolean, got {read_back!r}')
-
         with self.gain_operation('schedule gains'):
             uid, gains, gain_timestamps = self._read_archived_gains(update_id, exact=True)
             if not self.gain_hdf5.is_float_set(uid):
                 raise ValueError(f'Digital gains {uid} are not floating point gains (log gain of 0 for all inputs)')
-            filename = self.gain_hdf5.get_filename(uid)
+            source = self._gain_source('update_id', gains, update_id=uid, filename=self.gain_hdf5.get_filename(uid))
+            return await self._schedule_quantized_gains(gains, frame, read_back, source, gain_timestamps)
 
-            if bank is not None and bank >= 0:
-                in_use = await self.fpgas.get_common_gain_bank_async()
-                if bank != in_use ^ 1:
-                    raise ValueError(f'Cannot schedule gains in bank {bank}: the bank that is not in use is {in_use ^ 1}')
+    async def schedule_gains_with_scaling_array(self, scale, frame, read_back=True, label=None):
+        """Switch all the channels to the reference gains multiplied by `scale`, at the specified frame.
 
-            rate = self.fpgas.ib[0].FRAME_RATE
-            min_lead = self.config.fpga.get('gain_switch_min_lead', self.GAIN_SWITCH_MIN_LEAD_S)
-            max_lead = self.config.fpga.get('gain_switch_max_lead', self.GAIN_SWITCH_MAX_LEAD_S)
+        The reference gains are the archived set loaded at startup (see `gains_reference`). Every input uses the
+        same factors: the gains of bin ``i`` are the reference gains of bin ``i`` times ``scale[i]``, quantized.
+
+        Parameters:
+            scale (list of float): one factor per frequency bin (8192 for Pathfinder), in natural bin order. Each
+                factor must be finite and >= 0. A factor of 0 gives a gain of 0.
+            frame (int): full (48-bit) number of the first frame that uses the gains
+            read_back (bool): if True, verify the gains in the FPGAs before arming the switch
+            label (str or None): optional text that names this switch in the status and the logs
+
+        Returns:
+            dict: see `_schedule_quantized_gains()`, plus ``gains_rounded_to_zero``: ``{chan_id: number of
+            bins}`` for the channels where a factor > 0 gave a gain too small to be stored (it became 0).
+
+        Raises:
+            ValueError: invalid arguments, or gains the format cannot represent (nothing written)
+            RuntimeError: the gains cannot be changed now. The gains in use did not change.
+            GainSwitchError: failure while arming. A fault is latched.
+        """
+        label = self._check_label(label)
+        with self.gain_operation('schedule gains'):
+            reference = self._get_reference_gains()
+            nbins = len(next(iter(reference.values())))
             try:
-                info = await self.fpgas.schedule_gains_async(
-                    gains, frame, gain_timestamps=gain_timestamps,
-                    min_lead_frames=int(min_lead * rate), max_lead_frames=int(max_lead * rate),
-                    read_back=read_back)
-            except GainSwitchError as e:
-                await self._latch_gain_fault(f'Failed to arm the switch to {uid} at frame {frame}: {e}')
-                raise
+                scale = np.asarray(scale, dtype=float)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f'scale must be a list of {nbins} numbers: {e}') from e
+            if scale.shape != (nbins,):
+                raise ValueError(f'scale must have {nbins} values (one per frequency bin), got shape {scale.shape}')
+            bad = ~np.isfinite(scale) | (scale < 0)
+            if bad.any():
+                raise ValueError(f'Scaling factors must be finite and >= 0. Bins {np.flatnonzero(bad)[:20].tolist()} '
+                                 f'({int(bad.sum())} in total) are not')
 
-            self.gains_pending = dict(update_id=uid, filename=filename, bank=info['bank'], frame=frame)
-            self._gain_watcher = asyncio.create_task(self._watch_gain_switch(self.gains_pending))
-        self.log.info(f'{self!r}: Digital gains {uid} will be used from frame {frame} (bank {info["bank"]})')
-        return dict(update_id=uid, filename=filename, **info)
+            quantized = self._quantize_channels({cid: glin * scale for cid, glin in reference.items()})
+            rounded_to_zero = {str(cid): int(np.sum((q == 0) & (scale > 0) & (reference[cid] > 0)))
+                               for cid, q in quantized.items()}
+            rounded_to_zero = {cid: n for cid, n in rounded_to_zero.items() if n}
+            if rounded_to_zero:
+                self.log.warning(f'{self!r}: Some gains became 0 because they are too small to be stored: '
+                                 f'{rounded_to_zero}')
+            gains = {cid: (q, 0) for cid, q in quantized.items()}
+            source = self._gain_source(
+                'scaling_array', gains, reference_update_id=self.gains_reference['update_id'],
+                reference_filename=self.gains_reference['filename'],
+                scaling_array_checksum=scaling_array_checksum(scale), label=label)
+            info = await self._schedule_quantized_gains(gains, frame, read_back, source)
+            return dict(info, gains_rounded_to_zero=rounded_to_zero)
+
+    async def schedule_gains_with_full_gains(self, gains, frame, read_back=True, label=None):
+        """Switch all the channels to the given gains, at the specified frame.
+
+        Parameters:
+            gains (list): ``[[target, [glin, glog]], ...]``, the format of `set-gains-now-unsynchronized`, with one
+                entry for every channel of the array and no wildcards: ``target`` is ``[crate, slot, channel]``
+                (``slot`` 0-based, as in ``Motherboard.get_id()``), ``glin`` one gain per frequency bin (finite,
+                >= 0), and ``glog`` 0 (floating point gains; -1 is accepted too). The gains are quantized here.
+            frame (int): full (48-bit) number of the first frame that uses the gains
+            read_back (bool): if True, verify the gains in the FPGAs before arming the switch
+            label (str or None): optional text that names this switch in the status and the logs
+
+        Returns:
+            dict: see `_schedule_quantized_gains()`
+
+        Raises:
+            ValueError: invalid arguments, missing or unknown channels, or gains the format cannot represent
+            RuntimeError: the gains cannot be changed now. The gains in use did not change.
+            GainSwitchError: failure while arming. A fault is latched.
+        """
+        label = self._check_label(label)
+        with self.gain_operation('schedule gains'):
+            nbins = self._number_of_bins()
+            channel_ids = set(self.fpgas.get_channel_ids())
+            if isinstance(gains, dict):
+                gains = list(gains.items())
+            if not isinstance(gains, (list, tuple)):
+                raise ValueError('gains must be a list of [target, [glin, glog]]')
+            given = {}
+            for entry in gains:
+                try:
+                    target, (glin, glog) = entry
+                except (TypeError, ValueError):
+                    raise ValueError(f'Each entry of gains must be [target, [glin, glog]], got {str(entry)[:100]}')
+                if not isinstance(target, (list, tuple)) or len(target) != 3 or any(t in ('*', None) for t in target):
+                    raise ValueError(f'Each target must be an explicit [crate, slot, channel] (no wildcards), got {target!r}')
+                cid = tuple(target)
+                if cid in given:
+                    raise ValueError(f'Channel {cid} is given more than once')
+                if isinstance(glog, bool) or glog not in (0, -1):
+                    raise ValueError(f'glog must be 0 (floating point gains) for channel {cid}, got {glog!r}')
+                try:
+                    glin = np.asarray(glin, dtype=float)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(f'The gains of channel {cid} must be numbers: {e}') from e
+                if glin.shape != (nbins,):
+                    raise ValueError(f'Channel {cid} must have {nbins} gains, got shape {glin.shape}')
+                given[cid] = glin
+            missing, unknown = channel_ids - set(given), set(given) - channel_ids
+            if missing or unknown:
+                raise ValueError(f'The gains must cover exactly the channels of the array. Missing: '
+                                 f'{sorted(missing, key=str)}. Unknown: {sorted(unknown, key=str)}')
+            for cid, glin in given.items():
+                if not np.all(np.isfinite(glin)) or np.any(glin < 0):
+                    raise ValueError(f'The gains of channel {cid} must be finite and >= 0')
+            quantized = self._quantize_channels(given)
+            gains = {cid: (q, 0) for cid, q in quantized.items()}
+            source = self._gain_source('full_gains', gains, label=label)
+            return await self._schedule_quantized_gains(gains, frame, read_back, source)
 
     async def _watch_gain_switch(self, pending):
         """Wait for the armed switch, and check that all the channels switched.
@@ -2006,12 +2255,14 @@ class FPGAMaster(object):
         except Exception as e:
             if self.gains_pending is not pending:
                 return  # cancelled or stopped meanwhile
-            await self._latch_gain_fault(f'The switch to {pending["update_id"]} at frame {pending["frame"]} failed: {e!r}')
+            await self._latch_gain_fault(
+                f'The switch to {self._describe_source(pending["source"])} at frame {pending["frame"]} failed: {e!r}')
         else:
-            self.gains_active = dict(update_id=pending['update_id'], filename=pending['filename'])
+            self.gains_active = dict(update_id=pending['update_id'], filename=pending['filename'], source=pending['source'])
             self.last_gain_switch = dict(pending, checked_at_frame=now, time=time.time())
             self.gains_pending = None
-            self.log.info(f'{self!r}: All channels use digital gains {pending["update_id"]} since frame {pending["frame"]}')
+            self.log.info(f'{self!r}: All channels use digital gains {self._describe_source(pending["source"])} '
+                          f'since frame {pending["frame"]}')
 
     async def cancel_gain_switch(self):
         """Cancel the pending gain switch. Raises if there is none, or if it is too close."""
@@ -2033,10 +2284,11 @@ class FPGAMaster(object):
                 if switched:
                     raise GainSwitchError(f'channels {switched} had already switched')
             except Exception as e:
-                await self._latch_gain_fault(f'Failed to cancel the switch to {pending["update_id"]}: {e!r}')
+                await self._latch_gain_fault(f'Failed to cancel the switch to {self._describe_source(pending["source"])}: {e!r}')
                 raise
             self.gains_pending = None
-            self.log.warning(f'{self!r}: Cancelled the switch to digital gains {pending["update_id"]} at frame {pending["frame"]}')
+            self.log.warning(f'{self!r}: Cancelled the switch to digital gains {self._describe_source(pending["source"])} '
+                             f'at frame {pending["frame"]}')
             return pending
         finally:
             self._gain_operation_name = None
@@ -2085,7 +2337,7 @@ class FPGAMaster(object):
         return dict(
             state=state, operation=self._gain_operation_name, frame=frame,
             active=self.gains_active, pending=self.gains_pending, fault=self.gain_fault,
-            last_switch=self.last_gain_switch,
+            last_switch=self.last_gain_switch, reference=self.gains_reference,
             consistent=len({st['current'] for st in status.values()}) == 1,
             boards=boards)
 
@@ -2235,6 +2487,14 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
     Wraps the FPGAMaster object within a REST server to expose its key methods over HTTP GET or POST requests.
     """
     DEFAULT_PORT = 54321
+    # Largest request body accepted, in bytes
+    CLIENT_MAX_SIZE = 64 * 1024 * 1024
+
+    def _create_app(self):
+        """Create the web application with all the endpoints, accepting requests up to CLIENT_MAX_SIZE bytes."""
+        app = aiohttp.web.Application(client_max_size=self.CLIENT_MAX_SIZE)
+        app.add_routes(self.get_endpoint_routes())
+        return app
 
     def __init__(self, address='', port=DEFAULT_PORT, dummy=False):
 
@@ -2242,6 +2502,11 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
             address=address,
             port=port,
             heartbeat_string=None)
+
+        # Allow large requests (e.g. full gains for every channel, ~20 MB of JSON). aiohttp's default limit is
+        # 1 MiB. wtl's AsyncRESTServer creates the application without a limit argument; its server starts in a task
+        # that reads self.app when it runs, so replacing the application here takes effect.
+        self.app = self._create_app()
 
         # self.port = port # port on which the web server will be run
         self.dummy = dummy
@@ -2609,41 +2874,42 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
         return dict(message='Data capture updated')
 
 
-    @endpoint('set-gains')
-    async def set_gains(self, gains):
-        """ REST endpoint to set the gains for desired channels.
+    @endpoint('set-gains-now-unsynchronized')
+    async def set_gains_now_unsynchronized(self, gains):
+        """ REST endpoint to set the gains of some channels immediately, without synchronizing the boards.
+
+        For expert use. Bank 0 of each target channel is written and made active right away, one board after another,
+        so the boards do not change gains at the same frame. To change the gains of the whole array at a chosen frame,
+        use `schedule-gains-with-scaling-array`, `schedule-gains-with-full-gains` or `schedule-gains-with-update-id`.
 
         Parameters:
 
-            gains (list): List of of (target, gain_spec) describing the
-                gains to be applied to the specified targets.
+            gains (list): ``[[target, [glin, glog]], ...]``:
 
-                ``target_list`` is a list of tuples specifying the (crate,
-                slot, channels) to apply the gain to. "*" can be used as a
-                wildcard, and any missing element is also considered to be a
-                wildcard.
+                - ``target`` is ``[crate, slot, channel]``. ``slot`` is 0-based (as in ``Motherboard.get_id()``;
+                  ``get-stream-id-map`` shows it 1-based). ``"*"``, ``null`` or a missing element is a wildcard:
+                  ``[0]`` is every channel of crate 0, ``["*"]`` every channel. A crate or slot that matches no board
+                  is ignored; a channel the board does not have is an error. Later entries override earlier ones.
 
+                - ``glin`` is one gain for all the bins, or one gain per bin (8192 for Pathfinder) in natural order.
 
-                ``gain_spec`` specify the target gain as a (glin, glog) tuple,
-                where ``glin`` is a gain scalar or 1024-element vector, and
-                ``glog`` is a integer post-scaler value.
+                - ``glog`` is 0 for floating point gains (-1 and null are accepted too). A value > 0 selects 16-bit
+                  integer gains with that shift, which takes the channels out of floating point mode: synchronized
+                  switches are then refused until floating point gains are loaded again.
 
-
+        Errors are returned with a HTTP error status.
 
         Example::
 
-            curl -H "Content-Type: application/json" -X POST http://localhost:54321/set-gains -d '{"gains": [ [["*"], [1.0, 22]] ] }'
+            curl -H "Content-Type: application/json" -X POST http://localhost:54321/set-gains-now-unsynchronized -d '{"gains": [ [["*"], [1e9, 0]] ] }'
         """
-        if not (self.fpga_master and self.fpga_master.state == 'on' and self.fpga_master.fpgas):
-            self.log.warning(f"{self!r}: FPGA array is not ready to accept command")
-            return dict(message="FPGA not ready")
+        return await self._gain_request(
+            'set-gains-now-unsynchronized',
+            lambda: self._set_gains_now(gains))
 
-        try:
-            await self.fpga_master.set_gains_async(gains)
-            return dict(message='Gains updated')
-        except Exception as e:
-            self.log.error(f'{self!r}: set_gains error: {e}')
-            raise
+    async def _set_gains_now(self, gains):
+        await self.fpga_master.set_gains_async(gains)
+        return dict(message='Gains updated', active=self.fpga_master.gains_active)
 
 
     @endpoint('serial-compute-gains')
@@ -3177,6 +3443,8 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
         """
         uid = await self._gain_request(
             'load-gains', self.fpga_master.load_gains, update_id=update_id, bank=bank, when=when)
+        # `when` is 'now' (default) or null (write the bank without switching). To switch at a frame, use
+        # schedule-gains-with-update-id.
         if isinstance(uid, aiohttp.web.Response):
             return uid
         msg = f'Loaded digital gains with update_id = {uid} to bank {bank}.'
@@ -3210,13 +3478,64 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
         """
         return await self._gain_request('get-stream-id-map', self.fpga_master.get_stream_id_map)
 
-    @endpoint('schedule-gains')
-    async def schedule_gains(self, update_id=None, frame=None, read_back=True):
-        """ REST endpoint to switch all the channels to archived gains at the specified frame.
+    @endpoint('schedule-gains-with-scaling-array')
+    async def schedule_gains_with_scaling_array(self, scale=None, frame=None, read_back=True, label=None):
+        """ REST endpoint to switch all the channels to the reference gains times a scaling array, at a frame.
 
         Parameters:
 
-            update_id (str): identifier of the gains (see `list-gains`)
+            scale (list of float): one factor per frequency bin (8192 for Pathfinder), in natural bin order, the same
+                for every input. Each factor must be finite and >= 0.
+
+            frame (int): full (48-bit) number of the first frame that uses the gains
+
+            read_back (bool): if True (default), verify the gains in the FPGAs before arming the switch
+
+            label (str): optional text that names the switch in `get-gain-switch-status` and the logs
+
+        The reference gains are the archived set fpga_master loaded at startup (`reference` in
+        `get-gain-switch-status`). Returns once the switch is armed, with the checksums that identify it
+        (`source.scaling_array_checksum`, `source.gains_checksum`). Use `get-gain-switch-status` to know its result.
+        Errors are returned with a HTTP error status.
+
+        Example:
+
+            curl -H "Content-Type: application/json" -X POST http://localhost:54321/schedule-gains-with-scaling-array -d '{"scale": [1.0, 1.0, ...], "frame": 1234567890}'
+        """
+        return await self._gain_request(
+            'schedule-gains-with-scaling-array', self.fpga_master.schedule_gains_with_scaling_array,
+            scale, frame, read_back=read_back, label=label)
+
+    @endpoint('schedule-gains-with-full-gains')
+    async def schedule_gains_with_full_gains(self, gains=None, frame=None, read_back=True, label=None):
+        """ REST endpoint to switch all the channels to the given gains, at a frame.
+
+        Parameters:
+
+            gains (list): ``[[[crate, slot, channel], [glin, 0]], ...]``, one entry for every channel of the array,
+                without wildcards (see `set-gains-now-unsynchronized` for the format; ``slot`` is 0-based).
+
+            frame (int): full (48-bit) number of the first frame that uses the gains
+
+            read_back (bool): if True (default), verify the gains in the FPGAs before arming the switch
+
+            label (str): optional text that names the switch in `get-gain-switch-status` and the logs
+
+        Returns once the switch is armed. Use `get-gain-switch-status` to know its result.
+        Errors are returned with a HTTP error status.
+        """
+        return await self._gain_request(
+            'schedule-gains-with-full-gains', self.fpga_master.schedule_gains_with_full_gains,
+            gains, frame, read_back=read_back, label=label)
+
+    @endpoint('schedule-gains-with-update-id')
+    async def schedule_gains_with_update_id(self, update_id=None, frame=None, read_back=True):
+        """ REST endpoint to switch all the channels to a set of gains from the archive, at a frame.
+
+        Parameters:
+
+            update_id (str): identifier of the gains (see `list-gains`). It must be in the archive that
+                fpga_master indexed when it started.
 
             frame (int): full (48-bit) number of the first frame that uses the gains
 
@@ -3227,10 +3546,11 @@ class FPGAMasterAsyncRESTServer(AsyncRESTServer):
 
         Example:
 
-            curl -H "Content-Type: application/json" -X POST http://localhost:54321/schedule-gains -d '{"update_id": "gnss_0p50", "frame": 1234567890}'
+            curl -H "Content-Type: application/json" -X POST http://localhost:54321/schedule-gains-with-update-id -d '{"update_id": "gnss_0p50", "frame": 1234567890}'
         """
         return await self._gain_request(
-            'schedule-gains', self.fpga_master.schedule_gains, update_id, frame, read_back=read_back)
+            'schedule-gains-with-update-id', self.fpga_master.schedule_gains_with_update_id,
+            update_id, frame, read_back=read_back)
 
     @endpoint('get-gain-switch-status')
     async def get_gain_switch_status(self):
@@ -3568,9 +3888,19 @@ class FPGAMasterAsyncRESTClient(AsyncRESTClient):
         """ List the sets of gains in the archive."""
         return await self.get('list-gains')
 
-    async def schedule_gains(self, update_id, frame, read_back=True):
+    async def schedule_gains_with_update_id(self, update_id, frame, read_back=True):
         """ Switch to archived gains at the specified frame."""
-        return await self.post('schedule-gains', update_id=update_id, frame=frame, read_back=read_back)
+        return await self.post('schedule-gains-with-update-id', update_id=update_id, frame=frame, read_back=read_back)
+
+    async def schedule_gains_with_scaling_array(self, scale, frame, read_back=True, label=None):
+        """ Switch to the reference gains times `scale` at the specified frame."""
+        return await self.post('schedule-gains-with-scaling-array', scale=[float(x) for x in scale], frame=frame,
+                               read_back=read_back, label=label)
+
+    async def schedule_gains_with_full_gains(self, gains, frame, read_back=True, label=None):
+        """ Switch to the given gains ``[[target, [glin, glog]], ...]`` at the specified frame."""
+        return await self.post('schedule-gains-with-full-gains', gains=gains, frame=frame, read_back=read_back,
+                               label=label)
 
     async def get_gain_switch_status(self):
         """ Get the state of the gains and gain switches."""
