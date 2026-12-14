@@ -3,7 +3,7 @@
 
 The boards must be powered (the PSU is controlled by hand) and not in use by fpga_master or a notebook. The array is
 programmed and opened with FPGAArray, with the settings given on the command line: `--hwm` is required, the others
-default to a shuffle8 crate with a local sync. Every check raises if something is wrong.
+default to a shuffle8 crate with an IRIG-B sync from the backplane. Every check raises if something is wrong.
 
     HWM='crs 158:1 160:2 155:3 161:4 147:5 238:6 260:7 269:8 272:9 275:10 258:11 227:12 232:13 241:14 229:15 213:16'
     python tests/link_hw_tests.py --hwm "$HWM"                      # all the checks (crate 013)
@@ -411,8 +411,8 @@ async def main():
     p.add_argument('--mode', default='shuffle8', help='FPGAArray mode')
     p.add_argument('--prog', type=int, choices=(0, 1, 2), default=2,
                    help='0: do not program, 1: program if needed, 2: always program')
-    p.add_argument('--sync-method', default='local', help='FPGAArray sync_method')
-    p.add_argument('--sync-source', default='bp_time', help='FPGAArray sync_source')
+    p.add_argument('--sync-method', default='irig-b', help='FPGAArray sync_method')
+    p.add_argument('--sync-source', default='bp_trig', help='FPGAArray sync_source')
     p.add_argument('--frames-per-packet', type=int, default=1)
     p.add_argument('--max-sync-time-difference', type=float, default=200)
     p.add_argument('--fpga-ip-addr-fn', default='(a,b,c+1,d)',
