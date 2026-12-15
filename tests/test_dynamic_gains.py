@@ -921,7 +921,7 @@ def test_scaling_array_label_and_reference_checks(hw, master):
 def test_min_lead_allows_a_switch_every_20_s(hw, master):
     async def go():
         for _ in range(3):
-            info = await master.schedule_gains_with_scaling_array(scale_with_gnss(0.5), hw.clock.frame + 15 * SEC)
+            info = await master.schedule_gains_with_scaling_array(scale_with_gnss(0.5), hw.clock.frame + 16 * SEC)
             await master._gain_watcher
             assert not master.gain_fault and info['frame_before_arming'] < info['frame']
         with pytest.raises(RuntimeError, match='between'):
