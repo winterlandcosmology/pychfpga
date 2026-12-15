@@ -253,7 +253,7 @@ class FPGAMaster(object):
     # be set in the config as fpga.gain_switch_min_lead and fpga.gain_switch_max_lead.
     # The minimum allows a switch every 20 s (the X-Engine integration period): writing, reading back and arming
     # all the boards must fit in it.
-    GAIN_SWITCH_MIN_LEAD_S = 10.0
+    GAIN_SWITCH_MIN_LEAD_S = 15.0  # write and read back on 16 boards (up to 6.6 s) plus the 5 s arming margin
     GAIN_SWITCH_MAX_LEAD_S = 3600.0
     # Maximum length of the label a client can attach to a scheduled switch
     GAIN_LABEL_MAX_LENGTH = 200
