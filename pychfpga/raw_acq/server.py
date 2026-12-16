@@ -283,7 +283,9 @@ class RawAcqAsyncRESTServer(AsyncRESTServer):
 
     @endpoint('get-rms')
     async def get_rms(self):
-        adc = self.receiver.processors.get("adc") if self.receiver else None
+        # The ADC processor is part of the raw data processor (processors["raw"].adc)
+        raw_proc = self.receiver.processors.get("raw") if self.receiver else None
+        adc = getattr(raw_proc, "adc", None)
         if self.receiver and self.receiver.is_running() and adc is not None:
             rms = await adc.get_adc_rms_async()
         else:
